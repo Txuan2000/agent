@@ -52,7 +52,7 @@
 <body>
 <header>
   <h1>Agent</h1>
-  <button id="scan" class="secondary" title="Quét mã QR /rc" hidden style="padding:4px 10px;font-size:13px">⌖ QR</button>
+  <button id="scan" class="secondary" title="Quét mã QR /rc" hidden style="padding:4px 10px;font-size:13px;white-space:nowrap;flex:none">⌖ QR</button>
   <select id="model" title="Model" hidden></select>
   <span id="path" class="pill">—</span>
 </header>
@@ -72,6 +72,8 @@
 const params = new URLSearchParams(location.hash.slice(1));
 let token = params.get("t") || localStorage.getItem("rc-token") || "";
 if (params.get("t")) { localStorage.setItem("rc-token", token); history.replaceState(null, "", location.pathname); }
+// a new /rc link opened on this page only changes the fragment: switch to its token
+addEventListener("hashchange", () => { const t = new URLSearchParams(location.hash.slice(1)).get("t"); if (t) { localStorage.setItem("rc-token", t); location.reload(); } });
 
 const $ = (id) => document.getElementById(id);
 const log = $("log");

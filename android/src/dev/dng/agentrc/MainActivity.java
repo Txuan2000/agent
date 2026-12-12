@@ -101,7 +101,15 @@ public class MainActivity extends Activity {
 
     private void openLink(String link) {
         Uri u = Uri.parse(link);
-        remember(u.getScheme() + "://" + u.getAuthority());
+        String origin = u.getScheme() + "://" + u.getAuthority();
+        remember(origin);
+        String current = web.getUrl();
+        String token = u.getFragment() != null && u.getFragment().startsWith("t=") ? u.getFragment().substring(2) : "";
+        // same page, new #t=: a fragment change does not reload it, so hand the page the token
+        if (current != null && current.startsWith(origin + "/") && token.matches("[0-9a-f]{16,128}")) {
+            web.evaluateJavascript("localStorage.setItem('rc-token','" + token + "');location.reload()", null);
+            return;
+        }
         web.loadUrl(link);
     }
 
