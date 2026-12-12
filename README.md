@@ -117,6 +117,18 @@ context_limit = 60000             # such servers do not report n_ctx
 # provider = "openai"             # default: "llama" for 127.0.0.1/localhost, "openai" otherwise
 ```
 
+**Several models (like GitHub Copilot CLI's `providers.json`)**: put a `providers.json` next to the user
+config, in Copilot's format, and name models `provider/id`:
+
+```json
+{ "providers": [ { "name": "dng-ai-gateway", "baseUrl": "http://192.168.0.101:8083/v1", "apiKeyEnv": "DNG_GATEWAY_KEY" } ],
+  "models": [ { "id": "coding", "provider": "dng-ai-gateway" }, { "id": "fast", "provider": "dng-ai-gateway" } ] }
+```
+
+`model = "dng-ai-gateway/coding"` then supplies server and key; `/model` (and the phone's picker) lists
+these models plus the local GGUF ones and switches at once. `bearerToken` works as in Copilot, but
+`apiKeyEnv` keeps the key in the environment or in the agent's `.env` instead of in the file.
+
 Only standard fields are sent (no `cache_prompt`, `top_k`, `chat_template_kwargs`, which a gateway may reject),
 with bearer auth; token counts come from `usage`. `agent check` works against it; `/serve` does not apply.
 Code and prompts go to that server: choose one you trust with the repo.

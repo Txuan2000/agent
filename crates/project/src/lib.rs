@@ -16,6 +16,12 @@ pub struct Config {
     pub model: Option<String>,
     /// Environment variable holding the server's API key (never the key itself).
     pub api_key_env: Option<String>,
+    /// Set when `model` names a providers.json model (`provider/id`): the id the server expects.
+    #[serde(skip)]
+    pub provider_model: Option<String>,
+    /// A provider's literal `bearerToken` from providers.json (not from config files).
+    #[serde(skip)]
+    pub api_key_literal: Option<String>,
     /// Command that must succeed before the agent may finish after editing files.
     pub verify: Option<String>,
     /// Run a planning turn (thinking on) before acting.
@@ -159,6 +165,84 @@ pub fn port_of(url: &str) -> Result<u16> {
 }
 
 /// Per-user settings shared by every repo (model path, GPU): `%LOCALAPPDATA%\agent\config.toml`.
+/// `providers.json` next to the user config, in GitHub Copilot CLI's format:
+/// `{"providers":[{"name","baseUrl","bearerToken"}],"models":[{"id","provider"}]}`; `apiKeyEnv`
+/// may replace `bearerToken` (the key then comes from the environment or the agent's `.env`).
+/// Models are named `provider/id`, e.g. `dng-ai-gateway/coding`.
+#[derive(Deserialize, Debug, Clone, Default)]
+pub struct Providers {
+    #[serde(default)]
+    pub providers: Vec<ProviderDef>,
+    #[serde(default)]
+    pub models: Vec<ModelDef>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderDef {
+    pub name: String,
+    pub base_url: String,
+    pub bearer_token: Option<String>,
+    pub api_key_env: Option<String>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct ModelDef {
+    pub id: String,
+    pub provider: String,
+}
+
+pub fn providers_path() -> PathBuf {
+    user_config_path().with_file_name("providers.json")
+}
+
+impl Providers {
+    /// The user's providers.json; none (or unreadable): no provider models.
+    pub fn load() -> Providers {
+        Self::parse(&std::fs::read_to_string(providers_path()).unwrap_or_default())
+    }
+
+    pub fn parse(text: &str) -> Providers {
+        serde_json::from_str(text).unwrap_or_default()
+    }
+
+    /// Every model as `provider/id`, in file order.
+    pub fn names(&self) -> Vec<String> {
+        self.models.iter().filter(|m| self.providers.iter().any(|p| p.name == m.provider)).map(|m| format!("{}/{}", m.provider, m.id)).collect()
+    }
+
+    /// `provider/id`, or a bare id that only one provider has.
+    pub fn find(&self, name: &str) -> Option<(&ProviderDef, &ModelDef)> {
+        let hits: Vec<&ModelDef> = match name.split_once('/') {
+            Some((p, id)) => self.models.iter().filter(|m| m.provider == p && m.id == id).collect(),
+            None => self.models.iter().filter(|m| m.id == name).collect(),
+        };
+        let [m] = hits.as_slice() else { return None };
+        Some((self.providers.iter().find(|p| p.name == m.provider)?, m))
+    }
+}
+
+impl Config {
+    /// Points the config at a providers.json model (server, key, the id to send). False when
+    /// `name` is not one.
+    pub fn use_provider_model(&mut self, providers: &Providers, name: &str) -> bool {
+        let Some((p, m)) = providers.find(name) else { return false };
+        // the client appends /v1/chat/completions itself
+        self.server = p.base_url.trim_end_matches('/').trim_end_matches("/v1").to_string();
+        self.provider = Some(Provider::Openai);
+        self.model = Some(format!("{}/{}", p.name, m.id));
+        self.provider_model = Some(m.id.clone());
+        self.api_key_literal = p.bearer_token.clone().filter(|t| !t.is_empty());
+        self.api_key_env = p.api_key_env.clone();
+        true
+    }
+
+    /// The model name the server expects (`coding` for `dng-ai-gateway/coding`).
+    pub fn request_model(&self) -> Option<&str> {
+        self.provider_model.as_deref().or(self.model.as_deref()).filter(|m| !m.is_empty())
+    }
+}
+
 /// The agent's own secrets file: `KEY=value` lines next to the user config.
 pub fn agent_env_path() -> PathBuf {
     user_config_path().with_file_name(".env")
@@ -213,6 +297,8 @@ impl Default for Config {
             provider: None,
             model: None,
             api_key_env: None,
+            provider_model: None,
+            api_key_literal: None,
             verify: None,
             plan: false,
             allow: ["git status", "git diff", "git log", "ls", "pwd"].map(String::from).to_vec(),
@@ -272,6 +358,9 @@ impl Config {
     /// The API key named by `api_key_env`: the environment variable, else the same name in the
     /// agent's own `.env` (next to the user config, never a project's `.env`).
     pub fn api_key(&self) -> Result<Option<String>> {
+        if let Some(k) = &self.api_key_literal {
+            return Ok(Some(k.clone()));
+        }
         let Some(name) = self.api_key_env.as_deref().filter(|n| !n.is_empty()) else { return Ok(None) };
         if let Some(v) = std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
             return Ok(Some(v));
@@ -346,7 +435,11 @@ impl Project {
         let file = root.join(".agent").join("config.toml");
         let mut table = read_table(user_config)?;
         merge(&mut table, read_table(&file)?);
-        let config = Config::deserialize(table).with_context(|| format!("invalid config in {} or {}", user_config.display(), file.display()))?;
+        let mut config = Config::deserialize(table).with_context(|| format!("invalid config in {} or {}", user_config.display(), file.display()))?;
+        // `model = "provider/id"` from providers.json supplies server and key
+        if let Some(m) = config.model.clone() {
+            config.use_provider_model(&Providers::load(), &m);
+        }
         Ok(Self { root, config })
     }
 
@@ -422,6 +515,23 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn providers_json_like_copilot() {
+        let p = Providers::parse(r#"{"providers":[{"name":"gw","baseUrl":"http://10.0.0.2:8083/v1","bearerToken":"t0k"},{"name":"cloud","baseUrl":"https://api.x/v1/","apiKeyEnv":"X_KEY"}],
+            "models":[{"id":"coding","provider":"gw"},{"id":"fast","provider":"gw"},{"id":"fast","provider":"cloud"},{"id":"orphan","provider":"nope"}]}"#);
+        assert_eq!(p.names(), vec!["gw/coding", "gw/fast", "cloud/fast"]);
+        assert!(p.find("fast").is_none(), "ambiguous bare id");
+        assert_eq!(p.find("coding").unwrap().0.name, "gw");
+        let mut c = Config::default();
+        assert!(c.use_provider_model(&p, "gw/coding"));
+        assert_eq!((c.server.as_str(), c.request_model(), c.model.as_deref()), ("http://10.0.0.2:8083", Some("coding"), Some("gw/coding")));
+        assert!(c.is_openai() && c.api_key().unwrap().as_deref() == Some("t0k"));
+        assert!(c.use_provider_model(&p, "cloud/fast"));
+        assert_eq!((c.server.as_str(), c.api_key_literal.as_deref(), c.api_key_env.as_deref()), ("https://api.x", None, Some("X_KEY")));
+        assert!(!c.use_provider_model(&p, "gw/missing"));
+        assert!(Providers::parse("not json").names().is_empty());
+    }
 
     #[test]
     fn dotenv_values() {

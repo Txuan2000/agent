@@ -161,7 +161,7 @@ pub(crate) fn client(cfg: &agent_project::Config) -> Result<Client> {
     if !cfg.is_openai() {
         return Ok(Client::new(&cfg.server));
     }
-    let model = cfg.model.as_deref().filter(|m| !m.is_empty()).context("an OpenAI-compatible server needs `model` in the config")?;
+    let model = cfg.request_model().context("an OpenAI-compatible server needs `model` in the config (or a providers.json model)")?;
     Ok(Client::openai(&cfg.server, model, cfg.api_key()?))
 }
 

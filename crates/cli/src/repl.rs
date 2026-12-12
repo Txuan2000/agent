@@ -244,33 +244,77 @@ impl Repl {
         }
     }
 
-    /// `/model`: list the chat models next to the configured one; `/model <n|name>` switches to it
-    /// for this session and restarts the server if this session started it.
+    /// Local GGUF chat models next to `[serve] model`.
+    fn local_models(&self) -> Vec<std::path::PathBuf> {
+        self.project.config.serve.model.as_ref().and_then(|m| m.parent()).map(chat_models).unwrap_or_default()
+    }
+
+    /// Everything `/model` and the phone can pick: providers.json models (`provider/id`, like
+    /// Copilot CLI) first, then local GGUF models.
+    fn model_choices(&self) -> (Vec<String>, Vec<std::path::PathBuf>) {
+        (agent_project::Providers::load().names(), self.local_models())
+    }
+
+    /// `/model`: list the models; `/model <n|name>` switches for this session. A provider model
+    /// switches the server at once; a local GGUF uses llama-server (restarted if started here).
     async fn model(&mut self, arg: Option<&str>) {
-        let current = self.project.config.serve.model.clone();
-        let Some(dir) = current.as_ref().and_then(|m| m.parent()).map(|d| d.to_path_buf()) else {
-            return eprintln!("{}", dim("  no [serve] model configured: set one with /config user"));
-        };
-        let models = chat_models(&dir);
+        let (remote, local) = self.model_choices();
+        let current = self.model_name();
+        let stem = |m: &std::path::PathBuf| m.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let names: Vec<String> = remote.iter().cloned().chain(local.iter().map(stem)).collect();
         let Some(arg) = arg else {
-            for (i, m) in models.iter().enumerate() {
-                let mark = if Some(m) == current.as_ref() { green("●") } else { " ".into() };
-                let size = std::fs::metadata(m).map_or(0.0, |md| md.len() as f64 / 1e9);
-                eprintln!("  {mark} {} {} {}", i + 1, m.file_stem().unwrap_or_default().to_string_lossy(), dim(&format!("{size:.1} GB")));
+            if names.is_empty() {
+                return eprintln!("{}", dim("  no models: add providers.json next to the user config, or set [serve] model (/config user)"));
             }
-            return eprintln!("{}", dim(&format!("  /model <number or name> switches (models in {})", dir.display())));
+            for (i, n) in names.iter().enumerate() {
+                let mark = if *n == current { green("●") } else { " ".into() };
+                let note = match local.get(i.wrapping_sub(remote.len())) {
+                    Some(m) if i >= remote.len() => dim(&format!("local {:.1} GB", std::fs::metadata(m).map_or(0.0, |md| md.len() as f64 / 1e9))),
+                    _ => dim("provider"),
+                };
+                eprintln!("  {mark} {} {n} {note}", i + 1);
+            }
+            return eprintln!("{}", dim("  /model <number or name> switches (providers.json models, then local GGUF)"));
         };
-        let picked: Vec<&std::path::PathBuf> = match arg.parse::<usize>() {
-            Ok(n) => models.get(n.wrapping_sub(1)).into_iter().collect(),
-            Err(_) => models.iter().filter(|m| m.file_name().is_some_and(|f| f.to_string_lossy().to_lowercase().contains(&arg.to_lowercase()))).collect(),
+        let picked: Vec<usize> = match arg.parse::<usize>() {
+            Ok(n) if (1..=names.len()).contains(&n) => vec![n - 1],
+            Ok(_) => vec![],
+            Err(_) => match names.iter().position(|n| n.eq_ignore_ascii_case(arg)) {
+                Some(i) => vec![i],
+                None => (0..names.len()).filter(|&i| names[i].to_lowercase().contains(&arg.to_lowercase())).collect(),
+            },
         };
-        let [new] = picked.as_slice() else {
+        let [i] = picked.as_slice() else {
             return eprintln!("  {}", red(&format!("{} models match {arg:?}; /model lists them", picked.len())));
         };
-        if Some(*new) == current.as_ref() {
+        if names[*i] == current {
             return eprintln!("{}", dim("  already the current model"));
         }
-        self.project.config.serve.model = Some((*new).clone());
+        if *i < remote.len() {
+            let name = names[*i].clone();
+            if !self.project.config.use_provider_model(&agent_project::Providers::load(), &name) {
+                return eprintln!("  {}", red(&format!("{name} is not in providers.json")));
+            }
+            match crate::client(&self.project.config) {
+                Ok(c) => self.client = c,
+                Err(e) => return eprintln!("  {}", red(&format!("{e:#}"))),
+            }
+            let up = if self.client.health().await { green("●") } else { red("● unreachable") };
+            return eprintln!("  model → {} {up} {}", bold(&name), dim(&format!("(this session; to keep it: model = \"{name}\" with /config user)")));
+        }
+        // a local GGUF: back to llama-server if a provider was in use
+        let new = local[*i - remote.len()].clone();
+        if self.project.config.is_openai() {
+            let c = &mut self.project.config;
+            c.server = "http://127.0.0.1:8080".into();
+            c.provider = None;
+            c.model = None;
+            c.provider_model = None;
+            c.api_key_literal = None;
+            c.api_key_env = None;
+            self.client = Client::new(&c.server);
+        }
+        self.project.config.serve.model = Some(new);
         eprintln!("  model → {} {}", bold(&self.model_name()), dim("(this session; to keep it, set [serve] model with /config user)"));
         if self.server.is_some() {
             self.stop().await;
@@ -727,21 +771,9 @@ impl Repl {
     /// The models the phone may pick from (the `/model` list) and the current one.
     fn publish_models(&self) {
         let Some(rc) = &self.rc else { return };
-        if self.project.config.is_openai() {
-            let m = self.project.config.model.clone().unwrap_or_default();
-            return rc.set_models(&[m.clone()], &m);
-        }
-        let current = self.model_name();
-        let items: Vec<String> = self
-            .project
-            .config
-            .serve
-            .model
-            .as_ref()
-            .and_then(|m| m.parent())
-            .map(|d| chat_models(d).iter().filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect())
-            .unwrap_or_default();
-        rc.set_models(&items, &current);
+        let (remote, local) = self.model_choices();
+        let items: Vec<String> = remote.into_iter().chain(local.iter().filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))).collect();
+        rc.set_models(&items, &self.model_name());
     }
 
     async fn stop_quietly(&mut self) {
