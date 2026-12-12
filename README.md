@@ -150,6 +150,10 @@ target/release/agent run "..." --plan          # planning turn first (did not he
 target/release/agent undo                      # restore files changed by the last session
 ```
 
+**Accept-all**: `/accept-all on|off` in the REPL, `agent run --accept-all` (same as `--yes`), or
+`accept_all = true` in the user config runs every command without asking (phone approvals too).
+Only the user config can set it: a repo's `.agent/config.toml` cannot.
+
 Repo settings (`.agent/config.toml`, all optional, unknown keys rejected; they override the user config):
 
 ```toml

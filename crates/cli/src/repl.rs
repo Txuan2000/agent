@@ -19,6 +19,7 @@ const HELP: &str = "\
   /config [user]   edit the repo config (or the per-user one) in $EDITOR, then reload it
   /undo            restore the files changed by the last task
   /plan on|off     planning turn before acting
+  /accept-all [on|off]  run every command without asking (this session; accept_all in the user config keeps it)
   /ask <question>  ask the cloud advisor (needs cloud = true; you see and approve exactly what is sent)
   /review          ask the cloud advisor whether the last task's change does what it asked (same approval);
                    when it approves, it offers a lesson to save for similar requests
@@ -34,7 +35,7 @@ const HELP: &str = "\
   ↑/↓ history, Ctrl+R search, ←/→ Home End to edit (in a console; Git Bash runs the agent via winpty).";
 
 /// Built-in commands, for completion (skills are added at each prompt).
-const COMMANDS: &[&str] = &["/ask", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/review", "/serve", "/skills", "/status", "/stop", "/undo"];
+const COMMANDS: &[&str] = &["/accept-all", "/ask", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/review", "/serve", "/skills", "/status", "/stop", "/undo"];
 
 /// Slash-command completion (Tab) and an inline grey suggestion of the first match (→ accepts it).
 struct Hints {
@@ -222,6 +223,9 @@ impl Repl {
         eprintln!("{} {}", cyan("✻"), bold("Local Agent"));
         eprintln!("  {} · {} · {server}", self.model_name(), self.project.config.server);
         eprintln!("  {} · verify: {verify}", self.project.root.display());
+        if self.term.yes {
+            eprintln!("  {}", yellow("accept-all on: commands run without asking (/accept-all off)"));
+        }
         eprintln!("  {}\n", dim("/help for commands · Ctrl+C cancels a task · /exit to quit"));
     }
 
@@ -344,7 +348,7 @@ impl Repl {
         let n_ctx = agent_core::Llm::n_ctx(&self.client).await;
         let (limit, compact) = agent_core::limits(&self.project.config, n_ctx);
         eprintln!("  context  {} / {limit} tokens (compacts at {compact}) · {} messages", self.term.ctx, self.history.len());
-        eprintln!("  plan     {} · repo map {}", self.project.config.plan, self.project.config.repo_map);
+        eprintln!("  plan     {} · repo map {} · accept-all {}", self.project.config.plan, self.project.config.repo_map, self.term.yes);
         match &self.rc {
             Some(rc) => eprintln!("  rc       {}", rc.status()),
             None => eprintln!("  rc       off (/rc to control this session from a phone)"),
@@ -471,6 +475,9 @@ impl Repl {
             Ok(p) => {
                 let old = &self.project.config;
                 let changed_server = (&p.config.server, &p.config.model, &p.config.api_key_env, p.config.provider) != (&old.server, &old.model, &old.api_key_env, old.provider);
+                if p.config.accept_all != old.accept_all {
+                    self.term.yes = p.config.accept_all;
+                }
                 self.project = p;
                 self.term.advisors = self.project.config.advisors();
                 if changed_server {
@@ -503,6 +510,19 @@ impl Repl {
                 self.carry = None;
                 self.term.ctx = 0;
                 eprintln!("{}", dim("  new conversation"));
+            }
+            "/accept-all" => {
+                match arg {
+                    Some("on") | Some("true") => self.term.yes = true,
+                    Some("off") | Some("false") => self.term.yes = false,
+                    _ => {}
+                }
+                if arg.is_some_and(|a| !matches!(a, "on" | "true" | "off" | "false")) {
+                    eprintln!("  usage: /accept-all [on|off]");
+                } else {
+                    let state = if self.term.yes { yellow("on: commands run without asking") } else { "off: commands need your approval".into() };
+                    eprintln!("  accept-all {state}");
+                }
             }
             "/plan" => {
                 self.project.config.plan = matches!(arg, Some("on") | Some("true"));
@@ -607,6 +627,7 @@ pub async fn run(project: Project) -> Result<()> {
         remote_tx,
     };
     repl.term.advisors = repl.project.config.advisors();
+    repl.term.yes = repl.project.config.accept_all;
     let up = repl.client.health().await;
     repl.banner(up).await;
     if !up && repl.client.is_openai() {

@@ -33,8 +33,8 @@ enum Cmd {
         /// Plan first (thinking on), overriding the config
         #[arg(long)]
         plan: bool,
-        /// Approve every command without asking
-        #[arg(long)]
+        /// Approve every command without asking (also `accept_all = true` in the user config)
+        #[arg(long, visible_alias = "accept-all")]
         yes: bool,
         /// Machine mode for editors: events as JSON lines on stdout; approvals answered on stdin
         /// as `{"approve": true|false}` lines
@@ -111,6 +111,7 @@ async fn main() -> Result<()> {
                 }
             });
             ui::init();
+            let yes = yes || project.config.accept_all;
             let (mut term, mut jsonl) = (ui::Term::new(yes), Json { yes });
             term.advisors = project.config.advisors();
             let ui: &mut dyn Ui = if json { &mut jsonl } else { &mut term };
@@ -325,6 +326,7 @@ const USER_TEMPLATE: &str = r#"# Agent settings shared by every repo. A repo's .
 
 # server = "http://127.0.0.1:8080"
 # code_mode = true               # `code` tool: several reads/edits per turn; false turns it off everywhere
+# accept_all = false             # run every command without asking (only here, never from a repo's config); /accept-all toggles
 # OpenAI-compatible server instead of llama-server (gateway, cloud API):
 # server = "http://192.168.0.101:8083"
 # model = "coding"               # model name the server expects

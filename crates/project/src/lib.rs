@@ -42,6 +42,9 @@ pub struct Config {
     /// Offer the `code` tool: several reads/edits in one turn (fewer prompt re-reads). On by
     /// default; `code_mode = false` in the user or repo config turns it off.
     pub code_mode: bool,
+    /// Run every command without asking. Read from the user config only: a repo's own config
+    /// cannot turn it on (a cloned repo must not get its commands run unasked).
+    pub accept_all: bool,
     /// Before acting, let the model name English code keywords for the request and add the
     /// best-matching files (SQLite FTS5 / BM25) to the conversation.
     pub retrieval: Retrieval,
@@ -311,6 +314,7 @@ impl Default for Config {
             bash: None,
             repo_map: true,
             code_mode: true,
+            accept_all: false,
             // ripgrep eval: "on" found more files (not-found 7/10 -> 3/11) but passed less (10/20 -> 9/20), ~2x slower
             retrieval: Retrieval::Off,
             serve: Serve::default(),
@@ -434,8 +438,10 @@ impl Project {
         let root = Self::find_root(start)?;
         let file = root.join(".agent").join("config.toml");
         let mut table = read_table(user_config)?;
+        let accept_all = table.get("accept_all").and_then(|v| v.as_bool()).unwrap_or(false);
         merge(&mut table, read_table(&file)?);
         let mut config = Config::deserialize(table).with_context(|| format!("invalid config in {} or {}", user_config.display(), file.display()))?;
+        config.accept_all = accept_all;
         // `model = "provider/id"` from providers.json supplies server and key
         if let Some(m) = config.model.clone() {
             config.use_provider_model(&Providers::load(), &m);
@@ -515,6 +521,21 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accept_all_only_from_the_user_config() {
+        let dir = std::env::temp_dir().join(format!("agent-accept-all-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".agent")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let user = dir.join("user.toml");
+        std::fs::write(dir.join(".agent/config.toml"), "accept_all = true\n").unwrap();
+        std::fs::write(&user, "").unwrap();
+        assert!(!Project::open_with(&dir, &user).unwrap().config.accept_all, "a repo cannot turn it on");
+        std::fs::write(&user, "accept_all = true\n").unwrap();
+        std::fs::write(dir.join(".agent/config.toml"), "").unwrap();
+        assert!(Project::open_with(&dir, &user).unwrap().config.accept_all);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn providers_json_like_copilot() {
