@@ -101,7 +101,8 @@ async fn peer(socket: WebSocket, relay: Arc<Relay>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     // writer: queued messages plus a ping every 30 s (Cloudflare drops idle sockets after 100 s)
     let writer = tokio::spawn(async move {
-        let mut ping = tokio::time::interval(Duration::from_secs(30));
+        // first ping after 30 s, not at once: a browser answers it with a pong before its join
+        let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(30), Duration::from_secs(30));
         loop {
             tokio::select! {
                 m = rx.recv() => match m {
@@ -113,8 +114,16 @@ async fn peer(socket: WebSocket, relay: Arc<Relay>) {
         }
     });
 
-    // The first message must be a join, within 10 s.
-    let first = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+    // The first text message must be a join, within 10 s (pings/pongs before it don't count).
+    let first = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await;
     let Ok(Some(Ok(Message::Text(t)))) = first else { return finish(writer, tx) };
     let Ok(j) = serde_json::from_str::<Value>(&t) else { return finish(writer, tx) };
     let (Some(room), Some(role)) = (j["room"].as_str(), j["role"].as_str()) else { return finish(writer, tx) };
@@ -234,6 +243,18 @@ mod tests {
                 return serde_json::from_str(&t).unwrap();
             }
         }
+    }
+
+    #[tokio::test]
+    async fn pong_before_join_is_ignored() {
+        // Chromium answers an early ping before the page sends its join
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app()).await.unwrap() });
+        let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        phone.send(M::Pong(Vec::new().into())).await.unwrap();
+        phone.send(M::Text(json!({"t":"join","room":"0f".repeat(32),"role":"client"}).to_string().into())).await.unwrap();
+        assert_eq!(next_json(&mut phone).await["t"], "joined");
     }
 
     #[tokio::test]
