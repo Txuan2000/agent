@@ -52,6 +52,7 @@
 <body>
 <header>
   <h1>Agent</h1>
+  <button id="scan" class="secondary" title="Quét mã QR /rc" hidden style="padding:4px 10px;font-size:13px">⌖ QR</button>
   <select id="model" title="Model" hidden></select>
   <span id="path" class="pill">—</span>
 </header>
@@ -275,9 +276,13 @@ act.onclick = () => {
 input.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) act.click(); });
 update();
 
+// Inside the Android app: scan QR codes with the app's own scanner.
+if (window.AgentApp) { $("scan").hidden = false; $("scan").onclick = () => AgentApp.scan(); }
+
 (async () => {
   if (!token) {
-    $("hint").innerHTML = `Chưa có mã phiên. Chạy <b>/rc</b> trong agent rồi quét QR, hoặc dán link vào đây:<div class="row"><input type="text" id="paste" placeholder="https://…/#t=…"><button id="go">Mở</button></div>`;
+    $("hint").innerHTML = `Chưa có mã phiên. Chạy <b>/rc</b> trong agent rồi quét QR, hoặc dán link vào đây:<div class="row"><input type="text" id="paste" placeholder="https://…/#t=…"><button id="go">Mở</button>${window.AgentApp ? '<button id="scan2" class="secondary">Quét QR</button>' : ""}</div>`;
+    if ($("scan2")) $("scan2").onclick = () => AgentApp.scan();
     $("go").onclick = () => { const v = $("paste").value.trim(); const i = v.indexOf("#t="); if (i >= 0) { localStorage.setItem("rc-token", v.slice(i + 3)); location.reload(); } };
     return;
   }

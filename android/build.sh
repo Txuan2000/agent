@@ -31,7 +31,7 @@ open(p, "w", encoding="utf-8").write(nsc)
 PY
 
 "$BT/aapt2$EXE" compile --dir "$OUT/res" -o "$OUT/res.zip"
-"$BT/aapt2$EXE" link -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" -o "$OUT/base.apk" "$OUT/res.zip"
+"$BT/aapt2$EXE" link -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" -A assets -o "$OUT/base.apk" "$OUT/res.zip"
 javac -nowarn --release 11 -classpath "$JAR" -d "$OUT/classes" $(find src "$OUT/gen" -name '*.java')
 "$BT/d8$BAT" --release --min-api 24 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 cp "$OUT/base.apk" "$OUT/unsigned.apk"

@@ -8,7 +8,7 @@ PI_TARGET := aarch64-unknown-linux-musl
 # Relay for local tests (agent: /rc http://<this-pc-ip>:8084)
 RELAY_ADDR := 0.0.0.0:8084
 # Android app: public relay host (QR links open the app) and LAN relays reached over plain HTTP
-RELAY_HOST := rc.example.com
+RELAY_HOST := relay.dungeon2k.online
 LAN_HOSTS := 192.168.0.104,192.168.0.101
 # Git Bash for the shell scripts (make may run a 32-bit PowerShell, so not $env:ProgramFiles)
 GIT_BASH := $$env:ProgramW6432\Git\bin\bash.exe

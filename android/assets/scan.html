@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<style>
+  html, body { margin:0; height:100%; background:#000; color:#eee; font:15px system-ui,sans-serif; overflow:hidden; }
+  video { position:fixed; inset:0; width:100%; height:100%; object-fit:cover; }
+  .frame { position:fixed; left:50%; top:45%; width:68vmin; height:68vmin; transform:translate(-50%,-50%); border-radius:20px; box-shadow:0 0 0 200vmax rgba(0,0,0,.55); border:3px solid #4c8dff; }
+  .bar { position:fixed; left:0; right:0; bottom:0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); display:flex; flex-direction:column; gap:10px; align-items:center; }
+  #msg { text-align:center; min-height:20px; text-shadow:0 1px 3px #000; }
+  button { font:inherit; border:0; border-radius:12px; padding:12px 22px; color:#fff; background:#2a2e39; }
+</style>
+</head>
+<body>
+<video id="v" playsinline muted></video>
+<div class="frame"></div>
+<div class="bar">
+  <div id="msg">Đưa mã QR của /rc vào khung</div>
+  <button id="cancel">Hủy</button>
+</div>
+<script src="jsQR.js"></script>
+<script>
+"use strict";
+// QR scanning inside the app: the camera stream is read here (an app asset, so a secure context),
+// decoded with the platform BarcodeDetector when present, else jsQR; the link goes back to the app.
+const v = document.getElementById("v"), msg = document.getElementById("msg");
+const app = window.AndroidScan;
+let done = false;
+document.getElementById("cancel").onclick = () => app && app.onCancel();
+
+function accept(text) {
+  if (done || !text) return;
+  // a /rc link: http(s)://host/#t=<hex token>
+  if (/^https?:\/\/[^\s#]+\/?#t=[0-9a-f]{16,}$/i.test(text.trim())) {
+    done = true;
+    msg.textContent = "Đã quét, đang mở…";
+    if (navigator.vibrate) navigator.vibrate(40);
+    app && app.onScan(text.trim());
+  } else {
+    msg.textContent = "Không phải mã /rc của agent";
+  }
+}
+
+(async () => {
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  } catch (e) {
+    msg.textContent = "Không mở được camera: " + e.message;
+    return;
+  }
+  v.srcObject = stream;
+  await v.play();
+  const detector = "BarcodeDetector" in window ? new BarcodeDetector({ formats: ["qr_code"] }) : null;
+  const canvas = document.createElement("canvas"), ctx = canvas.getContext("2d", { willReadFrequently: true });
+  async function tick() {
+    if (done) { stream.getTracks().forEach((t) => t.stop()); return; }
+    try {
+      if (detector) {
+        const codes = await detector.detect(v);
+        if (codes.length) accept(codes[0].rawValue);
+      } else if (v.videoWidth) {
+        // decode a centred square, downscaled: fast enough on phones
+        const side = Math.min(v.videoWidth, v.videoHeight), size = Math.min(side, 640);
+        canvas.width = canvas.height = size;
+        ctx.drawImage(v, (v.videoWidth - side) / 2, (v.videoHeight - side) / 2, side, side, 0, 0, size, size);
+        const img = ctx.getImageData(0, 0, size, size);
+        const code = jsQR(img.data, size, size, { inversionAttempts: "dontInvert" });
+        if (code) accept(code.data);
+      }
+    } catch (e) { /* keep scanning */ }
+    setTimeout(tick, detector ? 120 : 200);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>
