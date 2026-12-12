@@ -7,6 +7,10 @@
 //! blocks P2P, they go through the relay encrypted with AES-256-GCM under
 //! `sha256("agent-rc-key:" + token)`, so the relay only ever forwards ciphertext.
 //!
+//! The QR token pairs one phone, once: its first hello is answered with `{"kind":"rekey","t":..}`
+//! (a fresh session token, sent only to that phone), and the agent moves to the new token's room.
+//! The QR code then leads to an empty room; the phone reconnects with the token it was given.
+//!
 //! Application messages are JSON. Agent -> phone: agent events (`{"kind": ...}`), approval
 //! requests (`{"kind":"approval","id":N,...}`), `{"kind":"hello_ack"}`. Phone -> agent:
 //! `{"type":"hello"}` (replays the recent backlog), `{"type":"task","text":..}` (queued),
@@ -51,9 +55,12 @@ type Sink = futures_util::stream::SplitSink<WsStream, Ws>;
 pub enum Command {
     /// Switch the chat model (applied when no task runs).
     Model(String),
+    /// A phone used the QR code: it no longer works, the phone holds the session token.
+    Paired,
 }
 
 pub struct Rc {
+    /// The one-time pairing token in the QR code (the session moves to a new one once paired).
     pub token: String,
     /// What the phone opens (also encoded in the QR code).
     pub link: String,
@@ -77,6 +84,8 @@ struct Shared {
     /// `{"kind":"models",...}` as last set by the agent.
     models: Mutex<Option<Value>>,
     out: Mutex<Option<mpsc::UnboundedSender<Out>>>,
+    /// The QR token was used: the session now runs on a token only the paired phone knows.
+    paired: std::sync::atomic::AtomicBool,
 }
 
 impl Shared {
@@ -134,6 +143,7 @@ impl Rc {
             queued: tokio::sync::Notify::new(),
             models: Mutex::new(None),
             out: Mutex::new(None),
+            paired: std::sync::atomic::AtomicBool::new(false),
         });
         // fail fast if the relay is unreachable, then keep reconnecting in the background
         let first = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::connect_async(&ws_url))
@@ -196,6 +206,11 @@ impl Rc {
         self.shared.phones.load(Ordering::Relaxed)
     }
 
+    /// True once a phone used the QR code (it no longer works).
+    pub fn paired(&self) -> bool {
+        self.shared.paired.load(Ordering::Relaxed)
+    }
+
     pub fn status(&self) -> String {
         self.shared.status.lock().unwrap().clone()
     }
@@ -223,8 +238,8 @@ impl Rc {
 }
 
 async fn session(ws_url: String, mut first: Option<WsStream>, token: String, stun: Vec<String>, shared: Arc<Shared>, mut out_rx: mpsc::UnboundedReceiver<Out>) {
-    let room = room_for(&token);
-    let cipher = cipher_for(&token);
+    let mut room = room_for(&token);
+    let mut cipher = cipher_for(&token);
     let mut backoff = 1u64;
     loop {
         let ws = match first.take() {
@@ -241,18 +256,27 @@ async fn session(ws_url: String, mut first: Option<WsStream>, token: String, stu
         };
         backoff = 1;
         *shared.status.lock().unwrap() = "waiting for a phone".into();
-        run_connection(ws, &room, &cipher, &stun, &shared, &mut out_rx).await;
+        if let Some(session_token) = run_connection(ws, &room, &cipher, &stun, &shared, &mut out_rx).await {
+            // paired: the QR room is left for good, the phone follows to the new one
+            room = room_for(&session_token);
+            cipher = cipher_for(&session_token);
+            shared.phones.store(0, Ordering::Relaxed);
+            *shared.status.lock().unwrap() = "paired; waiting for the phone to reconnect".into();
+            continue;
+        }
         shared.phones.store(0, Ordering::Relaxed);
         *shared.status.lock().unwrap() = "relay connection lost; reconnecting".into();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
-async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[String], shared: &Arc<Shared>, out_rx: &mut mpsc::UnboundedReceiver<Out>) {
+/// Serves one relay connection; `Some(token)` when a phone paired and the session moves to it.
+async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[String], shared: &Arc<Shared>, out_rx: &mut mpsc::UnboundedReceiver<Out>) -> Option<String> {
     let (mut sink, mut stream) = ws.split();
     if sink.send(Ws::Text(json!({ "t": "join", "room": room, "role": "agent" }).to_string().into())).await.is_err() {
-        return;
+        return None;
     }
+    let mut rekeyed = None;
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<Internal>();
     let mut phones: HashMap<String, Phone> = HashMap::new();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
@@ -290,7 +314,8 @@ async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[St
                             }
                             Some("enc") => {
                                 if let Some(text) = data["v"].as_str().and_then(|c| decrypt(cipher, c)) {
-                                    app_message(&from, &text, shared, &mut phones, &mut sink, cipher).await;
+                                    rekeyed = app_message(&from, &text, shared, &mut phones, &mut sink, cipher).await;
+                                    if rekeyed.is_some() { break }
                                 }
                             }
                             _ => {}
@@ -317,7 +342,10 @@ async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[St
                         if let Some(p) = phones.get_mut(&id) { p.dc = Some(dc); }
                         refresh_status(shared, &phones);
                     }
-                    Internal::Text(id, text) => app_message(&id, &text, shared, &mut phones, &mut sink, cipher).await,
+                    Internal::Text(id, text) => {
+                        rekeyed = app_message(&id, &text, shared, &mut phones, &mut sink, cipher).await;
+                        if rekeyed.is_some() { break }
+                    }
                     Internal::Closed(id) => {
                         // P2P gone (or never came): keep talking through the relay
                         let id = id.split(':').next().unwrap_or("").to_string();
@@ -330,7 +358,7 @@ async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[St
                 let Some(Out::Broadcast(s)) = o else { continue };
                 let ids: Vec<String> = phones.iter().filter(|(_, p)| p.hello).map(|(id, _)| id.clone()).collect();
                 for id in ids {
-                    if send_to(&id, &s, &phones, &mut sink, cipher).await.is_err() { return }
+                    if send_to(&id, &s, &phones, &mut sink, cipher).await.is_err() { return None }
                 }
             }
             _ = ping.tick() => {
@@ -341,6 +369,7 @@ async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[St
     for (_, p) in phones.drain() {
         close(p).await;
     }
+    rekeyed
 }
 
 fn refresh_status(shared: &Shared, phones: &HashMap<String, Phone>) {
@@ -364,9 +393,18 @@ async fn send_to(id: &str, text: &str, phones: &HashMap<String, Phone>, sink: &m
     sink.send(Ws::Text(msg.to_string().into())).await.map_err(|_| ())
 }
 
-async fn app_message(from: &str, text: &str, shared: &Shared, phones: &mut HashMap<String, Phone>, sink: &mut Sink, cipher: &Aes256Gcm) {
-    let Ok(v) = serde_json::from_str::<Value>(text) else { return };
+/// Handles one phone message; `Some(token)` when it paired a phone (see the module docs).
+async fn app_message(from: &str, text: &str, shared: &Shared, phones: &mut HashMap<String, Phone>, sink: &mut Sink, cipher: &Aes256Gcm) -> Option<String> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return None };
     match v["type"].as_str() {
+        Some("hello") if !shared.paired.load(Ordering::Relaxed) => {
+            // first phone on the QR token: hand it a session token and leave the QR room
+            let token = random_hex(20).ok()?;
+            send_to(from, &json!({ "kind": "rekey", "t": token }).to_string(), phones, sink, cipher).await.ok()?;
+            shared.paired.store(true, Ordering::Relaxed);
+            let _ = shared.commands.send(Command::Paired);
+            return Some(token);
+        }
         Some("hello") => {
             phones.entry(from.to_string()).or_default().hello = true;
             refresh_status(shared, phones);
@@ -376,7 +414,7 @@ async fn app_message(from: &str, text: &str, shared: &Shared, phones: &mut HashM
             let state = backlog.into_iter().chain(models.map(|m| m.to_string())).chain([shared.queue_state().to_string()]);
             for e in state {
                 if send_to(from, &e, phones, sink, cipher).await.is_err() {
-                    return;
+                    return None;
                 }
             }
         }
@@ -388,7 +426,7 @@ async fn app_message(from: &str, text: &str, shared: &Shared, phones: &mut HashM
             }
         }
         Some("dequeue") => {
-            let Some(i) = v["index"].as_u64() else { return };
+            let Some(i) = v["index"].as_u64() else { return None };
             let removed = {
                 let mut q = shared.queue.lock().unwrap();
                 (i as usize) < q.len() && q.remove(i as usize).is_some()
@@ -404,13 +442,14 @@ async fn app_message(from: &str, text: &str, shared: &Shared, phones: &mut HashM
         }
         Some("cancel") => (shared.on_cancel)(),
         Some("approve") => {
-            let (Some(id), Some(ok)) = (v["id"].as_u64(), v["ok"].as_bool()) else { return };
+            let (Some(id), Some(ok)) = (v["id"].as_u64(), v["ok"].as_bool()) else { return None };
             if let Some(tx) = shared.pending.lock().unwrap().remove(&id) {
                 let _ = tx.send(ok);
             }
         }
         _ => {}
     }
+    None
 }
 
 /// WebRTC side for one phone: the phone offers, the agent answers with all ICE candidates
@@ -567,10 +606,11 @@ mod tests {
         assert!(rc.link.starts_with(&format!("http://{addr}/#t=")));
         rc.publish(&json!({ "kind": "start", "task": "earlier" }));
 
+        let join = |token: &str| Ws::Text(json!({ "t": "join", "room": room_for(token), "role": "client" }).to_string().into());
         let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
-        phone.send(Ws::Text(json!({ "t": "join", "room": room_for(&rc.token), "role": "client" }).to_string().into())).await.unwrap();
-        let cipher = cipher_for(&rc.token);
-        let send = |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&cipher, &v.to_string()) } }).to_string().into());
+        phone.send(join(&rc.token)).await.unwrap();
+        let qr_cipher = cipher_for(&rc.token);
+        let qr_send = |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&qr_cipher, &v.to_string()) } }).to_string().into());
         async fn recv_app(phone: &mut WsStream, cipher: &Aes256Gcm) -> Value {
             loop {
                 let m = tokio::time::timeout(Duration::from_secs(10), phone.next()).await.expect("in time").unwrap().unwrap();
@@ -583,6 +623,30 @@ mod tests {
             }
         }
         // the agent learns about the phone before the hello arrives
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // pairing: the QR token's first hello gets a session token, then the QR code is dead
+        phone.send(qr_send(json!({ "type": "hello" }))).await.unwrap();
+        let rekey = recv_app(&mut phone, &qr_cipher).await;
+        assert_eq!(rekey["kind"], "rekey");
+        let session = rekey["t"].as_str().unwrap().to_string();
+        assert_ne!(session, rc.token);
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), commands.recv()).await.unwrap().unwrap(), Command::Paired);
+        assert!(rc.paired());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (mut stranger, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        stranger.send(join(&rc.token)).await.unwrap();
+        loop {
+            let Ws::Text(t) = stranger.next().await.unwrap().unwrap() else { continue };
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["t"] == "agent" {
+                assert_eq!(v["online"], false, "the QR code no longer reaches the agent");
+                break;
+            }
+        }
+        let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
+        phone.send(join(&session)).await.unwrap();
+        let cipher = cipher_for(&session);
+        let send = |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&cipher, &v.to_string()) } }).to_string().into());
         tokio::time::sleep(Duration::from_millis(300)).await;
         phone.send(send(json!({ "type": "hello" }))).await.unwrap();
         assert_eq!(recv_app(&mut phone, &cipher).await["kind"], "hello_ack");

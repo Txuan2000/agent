@@ -107,7 +107,8 @@ public class MainActivity extends Activity {
         String token = u.getFragment() != null && u.getFragment().startsWith("t=") ? u.getFragment().substring(2) : "";
         // same page, new #t=: a fragment change does not reload it, so hand the page the token
         if (current != null && current.startsWith(origin + "/") && token.matches("[0-9a-f]{16,128}")) {
-            web.evaluateJavascript("localStorage.setItem('rc-token','" + token + "');location.reload()", null);
+            // the page's hashchange handler switches token (or resumes the session this code paired)
+            web.evaluateJavascript("location.hash='t=" + token + "'", null);
             return;
         }
         web.loadUrl(link);

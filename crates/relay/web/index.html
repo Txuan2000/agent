@@ -69,11 +69,14 @@
 <script>
 "use strict";
 // Token: from the link's fragment (#t=...) — never sent to any server — or remembered on this device.
+// A QR token pairs once; the phone that used it keeps the session token it got (rc-pair:<qr>),
+// so scanning that code again on this phone resumes the session instead of breaking it.
+const useToken = (t) => localStorage.setItem("rc-token", localStorage.getItem("rc-pair:" + t) || t);
 const params = new URLSearchParams(location.hash.slice(1));
-let token = params.get("t") || localStorage.getItem("rc-token") || "";
-if (params.get("t")) { localStorage.setItem("rc-token", token); history.replaceState(null, "", location.pathname); }
+if (params.get("t")) { useToken(params.get("t")); history.replaceState(null, "", location.pathname); }
+let token = localStorage.getItem("rc-token") || "";
 // a new /rc link opened on this page only changes the fragment: switch to its token
-addEventListener("hashchange", () => { const t = new URLSearchParams(location.hash.slice(1)).get("t"); if (t) { localStorage.setItem("rc-token", t); location.reload(); } });
+addEventListener("hashchange", () => { const t = new URLSearchParams(location.hash.slice(1)).get("t"); if (t) { useToken(t); location.reload(); } });
 
 const $ = (id) => document.getElementById(id);
 const log = $("log");
@@ -203,6 +206,10 @@ const seen = new Set();
 function onApp(text) {
   let e; try { e = JSON.parse(text); } catch { return; }
   switch (e.kind) {
+    case "rekey":
+      // the QR code paired this phone: keep the session token it was given, reconnect with it
+      if (/^[0-9a-f]{16,128}$/.test(e.t || "")) { localStorage.setItem("rc-pair:" + token, e.t); localStorage.setItem("rc-token", e.t); location.reload(); }
+      break;
     case "hello_ack":
       log.innerHTML = ""; seen.clear(); turn = null; setRunning(false); // the replay rebuilds it
       if (!e.events) el("center", "Đã kết nối agent. Giao việc ở ô bên dưới.").id = "hint";
@@ -285,7 +292,7 @@ if (window.AgentApp) { $("scan").hidden = false; $("scan").onclick = () => Agent
   if (!token) {
     $("hint").innerHTML = `Chưa có mã phiên. Chạy <b>/rc</b> trong agent rồi quét QR, hoặc dán link vào đây:<div class="row"><input type="text" id="paste" placeholder="https://…/#t=…"><button id="go">Mở</button>${window.AgentApp ? '<button id="scan2" class="secondary">Quét QR</button>' : ""}</div>`;
     if ($("scan2")) $("scan2").onclick = () => AgentApp.scan();
-    $("go").onclick = () => { const v = $("paste").value.trim(); const i = v.indexOf("#t="); if (i >= 0) { localStorage.setItem("rc-token", v.slice(i + 3)); location.reload(); } };
+    $("go").onclick = () => { const v = $("paste").value.trim(); const i = v.indexOf("#t="); if (i >= 0) { useToken(v.slice(i + 3)); location.reload(); } };
     return;
   }
   try { await setupCrypto(); connect(); } catch (err) { $("hint").textContent = err.message; }

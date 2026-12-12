@@ -64,6 +64,10 @@ off; then the prompt and grammar are exactly what they were before.
 `/rc` in the console lets a phone drive the session: send tasks (queued while one runs), watch the steps
 and the answer, approve commands and cloud questions, stop the task, switch the model. `/rc stop` ends it.
 
+- **One phone per QR code, once.** The phone that scans it first is handed a fresh session token
+  (encrypted, only to that phone) and the agent moves to it; the QR page is deleted and the code
+  leads nowhere afterwards. That phone reconnects on its own (and scanning the same code again on
+  it resumes the session). Another phone: `/rc stop`, then `/rc`.
 - **No open port on your computer.** The agent connects out to an `agent-relay` you host (e.g. on a
   Raspberry Pi behind Cloudflare Tunnel). Phone and agent then open a **WebRTC data channel** (direct P2P;
   STUN: `rc_stun`); when NAT blocks it, messages go through the relay **encrypted end to end**

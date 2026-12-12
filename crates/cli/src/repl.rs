@@ -688,7 +688,17 @@ pub async fn run(project: Project) -> Result<()> {
                 }
             }
             Some(cmd) = remote_rx.recv() => {
-                let agent_rc::Command::Model(name) = cmd;
+                let name = match cmd {
+                    agent_rc::Command::Model(name) => name,
+                    agent_rc::Command::Paired => {
+                        // the QR code is used up: remove the page that shows it
+                        let _ = std::fs::remove_file(crate::remote::qr_path());
+                        eprintln!("\n  {} {}", green("●"), dim("phone paired: the QR code no longer works (/rc stop, then /rc, for another phone)"));
+                        eprint!("{}", bold("> "));
+                        let _ = std::io::stderr().flush();
+                        continue;
+                    }
+                };
                 eprintln!("\n  {} {}", cyan("◆"), bold(&format!("phone: switch model to {name}")));
                 repl.model(Some(&name)).await;
                 repl.publish_models();
@@ -748,8 +758,12 @@ impl Repl {
         }
         if let Some(rc) = &self.rc {
             eprintln!("  {} remote control: {}", green("●"), rc.status());
-            eprintln!("  {}", dim(&format!("link: {}", rc.link)));
-            let _ = crate::remote::open_in_browser(&crate::remote::qr_path());
+            if rc.paired() {
+                eprintln!("  {}", dim("the QR code was used by the paired phone; /rc stop, then /rc, for a new one"));
+            } else {
+                eprintln!("  {}", dim(&format!("link: {}", rc.link)));
+                let _ = crate::remote::open_in_browser(&crate::remote::qr_path());
+            }
             return;
         }
         let Some(relay) = arg.map(str::to_string).or_else(|| self.project.config.rc_relay.clone()) else {
@@ -784,7 +798,7 @@ impl Repl {
             Err(e) => eprintln!("  {}", red(&format!("{e:#}"))),
         }
         eprintln!("  {} remote control on: scan the QR code in your browser with the phone", green("●"));
-        eprintln!("  {}", dim(&format!("link (keep it private; /rc stop ends it): {}", rc.link)));
+        eprintln!("  {}", dim(&format!("link (one phone, once; /rc stop ends it): {}", rc.link)));
         self.rc = Some(Arc::new(rc));
         self.publish_models();
     }

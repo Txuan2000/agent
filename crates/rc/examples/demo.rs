@@ -15,8 +15,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(async move {
         while let Some(c) = commands.recv().await {
             println!("COMMAND {c:?}");
-            let agent_rc::Command::Model(m) = c;
-            {
+            if let agent_rc::Command::Model(m) = c {
                 r.set_models(&["Qwen3.5-4B".into(), "Qwen2.5-Coder-3B".into()], &m);
             }
         }
