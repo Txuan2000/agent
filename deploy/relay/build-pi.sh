@@ -12,4 +12,6 @@ export RUSTFLAGS="-C linker-flavor=ld.lld -C link-self-contained=yes"
 cargo build --profile release-min --locked -p agent-relay --target aarch64-unknown-linux-musl
 mkdir -p deploy/relay/out
 cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release-min/agent-relay" deploy/relay/out/agent-relay
-echo "deploy/relay/out/agent-relay ($(du -h deploy/relay/out/agent-relay | cut -f1), static aarch64)"
+# everything the Pi needs, side by side
+cp deploy/relay/cloudflared-config.yml deploy/relay/out/
+echo "deploy/relay/out/: agent-relay ($(du -h deploy/relay/out/agent-relay | cut -f1), static aarch64), cloudflared-config.yml"
