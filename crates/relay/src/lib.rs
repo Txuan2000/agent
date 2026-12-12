@@ -10,9 +10,12 @@
 //! - The agent is told `{"t":"peer","id":..}` / `{"t":"left","id":..}`; clients get
 //!   `{"t":"agent","online":bool}`. Every peer gets `{"t":"joined","id":..}` first.
 //!
-//! Listens on `RELAY_ADDR` (default 0.0.0.0:8084: phones on the LAN reach it directly; put Cloudflare
-//! Tunnel or another TLS proxy in front of it for access from outside). It holds no secrets: rooms are
+//! Configured by `relay.yml` (see [`config`]; default 0.0.0.0:8084: phones on the LAN reach it
+//! directly; put a TLS proxy in front of it for access from outside). It holds no secrets: rooms are
 //! token hashes and relayed messages are end-to-end encrypted.
+
+pub mod config;
+pub use config::Config;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -31,9 +34,6 @@ use tokio::sync::mpsc;
 pub const INDEX: &str = include_str!("../web/index.html");
 /// SHA-256 / AES-GCM in plain JS for pages without WebCrypto (plain-HTTP LAN relays).
 const JSCRYPTO: &str = include_str!("../web/jscrypto.js");
-const MAX_ROOMS: usize = 256;
-const MAX_CLIENTS: usize = 8;
-const MAX_MESSAGE: usize = 1 << 20;
 const AGENT: &str = "agent";
 
 type Tx = mpsc::UnboundedSender<Message>;
@@ -44,10 +44,10 @@ struct Room {
     clients: HashMap<String, Tx>,
 }
 
-#[derive(Default)]
 struct Relay {
     rooms: Mutex<HashMap<String, Room>>,
     next: AtomicU64,
+    config: Config,
 }
 
 fn text(v: Value) -> Message {
@@ -59,7 +59,7 @@ fn valid_room(r: &str) -> bool {
     r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Serves [`app`] on `listener` until the process ends.
+/// Serves the relay with the default config on `listener` until the process ends (tests).
 pub async fn serve(listener: tokio::net::TcpListener) {
     if let Err(e) = axum::serve(listener, app()).await {
         eprintln!("agent-relay: {e}");
@@ -67,7 +67,11 @@ pub async fn serve(listener: tokio::net::TcpListener) {
 }
 
 pub fn app() -> Router {
-    let relay = Arc::new(Relay::default());
+    app_with(Config::default())
+}
+
+pub fn app_with(config: Config) -> Router {
+    let relay = Arc::new(Relay { rooms: Mutex::new(HashMap::new()), next: AtomicU64::new(0), config });
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route("/health", get(|| async { "ok" }))
@@ -77,10 +81,10 @@ pub fn app() -> Router {
         .with_state(relay)
 }
 
-/// Android App Links: with `RELAY_ANDROID_SHA256` (the app's signing-certificate fingerprint, as
-/// printed by android/build.sh; several separated by commas) QR links open the app directly.
-async fn assetlinks() -> impl IntoResponse {
-    let fps: Vec<String> = std::env::var("RELAY_ANDROID_SHA256").unwrap_or_default().split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect();
+/// Android App Links: with the app's signing-certificate fingerprint(s) in `relay.yml`
+/// (`android.sha256_cert_fingerprints`, printed by android/build.sh) QR links open the app directly.
+async fn assetlinks(State(relay): State<Arc<Relay>>) -> impl IntoResponse {
+    let fps = &relay.config.android_fingerprints;
     let body = json!([{
         "relation": ["delegate_permission/common.handle_all_urls"],
         "target": { "namespace": "android_app", "package_name": "dev.dng.agentrc", "sha256_cert_fingerprints": fps }
@@ -89,7 +93,7 @@ async fn assetlinks() -> impl IntoResponse {
 }
 
 async fn ws(upgrade: WebSocketUpgrade, State(relay): State<Arc<Relay>>) -> impl IntoResponse {
-    upgrade.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| peer(socket, relay))
+    upgrade.max_message_size(relay.config.max_message_bytes).on_upgrade(move |socket| peer(socket, relay))
 }
 
 async fn peer(socket: WebSocket, relay: Arc<Relay>) {
@@ -153,7 +157,7 @@ fn finish(writer: tokio::task::JoinHandle<()>, tx: Tx) {
 impl Relay {
     fn join(&self, room: &str, id: &str, tx: Tx) -> Result<(), &'static str> {
         let mut rooms = self.rooms.lock().unwrap();
-        if !rooms.contains_key(room) && rooms.len() >= MAX_ROOMS {
+        if !rooms.contains_key(room) && rooms.len() >= self.config.max_rooms {
             return Err("relay full");
         }
         let r = rooms.entry(room.to_string()).or_default();
@@ -169,7 +173,7 @@ impl Relay {
                 let _ = tx.send(text(json!({ "t": "peer", "id": cid })));
             }
         } else {
-            if r.clients.len() >= MAX_CLIENTS {
+            if r.clients.len() >= self.config.max_clients_per_room {
                 return Err("too many clients in this room");
             }
             r.clients.insert(id.to_string(), tx.clone());

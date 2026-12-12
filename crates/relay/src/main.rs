@@ -1,8 +1,15 @@
-//! agent-relay binary: see the library docs.
+//! agent-relay binary: see the library docs. Configured by `relay.yml` (or `RELAY_CONFIG`).
 
 #[tokio::main]
 async fn main() {
-    let addr = std::env::var("RELAY_ADDR").unwrap_or_else(|_| "0.0.0.0:8084".into());
+    let (config, file) = match agent_relay::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("agent-relay: {e}");
+            std::process::exit(1);
+        }
+    };
+    let addr = config.addr.clone();
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -10,10 +17,10 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("agent-relay listening on http://{addr}");
-    if let Err(e) = axum::serve(listener, agent_relay::app()).await {
+    let source = file.map(|f| f.display().to_string()).unwrap_or_else(|| "defaults/environment".into());
+    eprintln!("agent-relay listening on http://{addr} (config: {source})");
+    if let Err(e) = axum::serve(listener, agent_relay::app_with(config)).await {
         eprintln!("agent-relay: {e}");
         std::process::exit(1);
     }
 }
-

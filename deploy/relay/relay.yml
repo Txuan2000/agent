@@ -1,0 +1,14 @@
+# agent-relay configuration (like dng-ai-gateway's gateway.yml). Put it next to the binary and start
+# agent-relay from that folder, or point RELAY_CONFIG at it. Strings may use ${NAME} or
+# ${NAME:-default}; a .env beside this file fills variables that are not set in the environment.
+server:
+  addr: "${RELAY_ADDR:-0.0.0.0:8084}"
+  max_rooms: 256
+  max_clients_per_room: 8
+  max_message_bytes: 1048576
+
+# Android App Links: QR links to this relay's HTTPS host open the app directly.
+# Fingerprint(s) printed by android/build.sh; keep them in .env as RELAY_ANDROID_SHA256.
+android:
+  sha256_cert_fingerprints:
+    - "${RELAY_ANDROID_SHA256:-}"
