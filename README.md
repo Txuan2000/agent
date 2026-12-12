@@ -69,8 +69,10 @@ and the answer, approve commands and cloud questions, stop the task, switch the 
   `AGENT_RC_NO_BROWSER=1` skips opening the QR page.
 
 **Relay on a Pi** (`deploy/relay/`): `./deploy/relay/build-pi.sh` (WSL/Linux: one ~0.9 MB static aarch64
-binary; nothing else needed on the Pi: no glibc version, Python or Node), copy `out/agent-relay` and `agent-relay.service` to the Pi, enable the service (listens on
-0.0.0.0:8084), then expose it with `cloudflared` (`cloudflared-config.yml`; WebSockets pass through).
+binary; nothing else needed on the Pi: no glibc version, Python or Node). Copy `out/agent-relay` to the Pi
+and run it as a service with your own tooling. It reads `RELAY_ADDR` (default `0.0.0.0:8084`) and, for QR
+links that open the Android app directly, `RELAY_ANDROID_SHA256` (printed by `android/build.sh`). Expose it
+with `cloudflared` (`cloudflared-config.yml`; WebSockets pass through).
 
 **Android app** (`android/`, a WebView on the relay page; no Gradle, built with the SDK's aapt2/javac/d8):
 `RELAY_HOST=rc.example.com ./android/build.sh`, then install over Wi-Fi debugging:
