@@ -8,6 +8,12 @@ Coding agent in Rust on a local model served by llama-server.
 cargo install --path crates/cli --locked     # puts `agent` in ~/.cargo/bin; rerun after every change
 ```
 
+## Make (Windows)
+
+`make help` lists the targets: `install`, `check`, `test`, `eval`, `relay`, `relay-run`, `pi` (static aarch64
+relay + relay.yml via WSL), `android` (`RELAY_HOST=… LAN_HOSTS=…`), `android-install DEVICE=ip:port`, `prune`,
+`clean`. Recipes run in PowerShell; the Pi build runs in WSL.
+
 ## Interactive console
 
 ```
