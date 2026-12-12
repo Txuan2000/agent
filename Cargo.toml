@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+agent-llm = { path = "crates/llm" }
+agent-tools = { path = "crates/tools" }
+agent-project = { path = "crates/project" }
+agent-core = { path = "crates/core" }
+
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+eventsource-stream = "0.2"
+futures-util = "0.3"
+globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+regex = "1"
+# localhost only, so no TLS; enable the `rustls` feature when cloud escalation lands
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] } # keeps "tool" before "args" in the grammar
+similar = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+toml = "1"
+
+# Small binaries for the Raspberry Pi relay: deploy/relay/build-pi.sh
+[profile.release-min]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

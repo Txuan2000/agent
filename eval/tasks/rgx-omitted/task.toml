@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi một dòng ngữ cảnh quá dài bị lược bỏ, ripgrep in ra một thông báo trong ngoặc vuông. Dịch thông báo đó ở mọi chỗ nó được in ra thành: [Đã bỏ qua dòng ngữ cảnh quá dài]'''
+check = '''! grep -qF '[Omitted long context line]' crates/printer/src/standard.rs && grep -qF '[Đã bỏ qua dòng ngữ cảnh quá dài]' crates/printer/src/standard.rs && cargo check --quiet --workspace'''
+target = ["crates/printer/src/standard.rs"]

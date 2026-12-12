@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi có lỗi xảy ra trong lúc tìm kiếm, ripgrep nên kết thúc với mã thoát 3 thay vì 2.'''
+check = '''grep -Pzo 'errored\(\) \{\s*ExitCode::from\(3\)' crates/core/main.rs > /dev/null && cargo check --quiet --workspace'''
+target = ["crates/core/main.rs"]

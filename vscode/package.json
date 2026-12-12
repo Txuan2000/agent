@@ -1,0 +1,29 @@
+{
+  "name": "local-agent",
+  "displayName": "Local Agent",
+  "description": "Coding agent on a local llama-server model",
+  "version": "0.1.0",
+  "publisher": "local",
+  "license": "MIT",
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./extension.js",
+  "activationEvents": [],
+  "contributes": {
+    "commands": [
+      { "command": "localAgent.open", "title": "Local Agent: Open" },
+      { "command": "localAgent.undo", "title": "Local Agent: Undo Last Session" },
+      { "command": "localAgent.config", "title": "Local Agent: Edit Config" },
+      { "command": "localAgent.serve", "title": "Local Agent: Start Model Server" }
+    ],
+    "configuration": {
+      "title": "Local Agent",
+      "properties": {
+        "localAgent.path": {
+          "type": "string",
+          "default": "agent",
+          "description": "Path to the agent binary, e.g. D:\\ws\\rust\\target\\release\\agent.exe"
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi người dùng gõ sai tên tùy chọn dòng lệnh, ripgrep gợi ý những tùy chọn gần giống. Hãy hạ ngưỡng độ giống nhau xuống 0.3 để gợi ý được nhiều hơn.'''
+check = '''grep -qF 'THRESHOLD: f64 = 0.3' crates/core/flags/parse.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/parse.rs"]

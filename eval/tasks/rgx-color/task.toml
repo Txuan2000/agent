@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Đổi màu mặc định của số dòng trong kết quả từ xanh lá sang xanh dương (blue).'''
+check = '''grep -qF '"line:fg:blue"' crates/printer/src/color.rs && cargo check --quiet --workspace'''
+target = ["crates/printer/src/color.rs"]

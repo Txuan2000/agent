@@ -1,0 +1,22 @@
+[package]
+name = "agent-relay"
+version.workspace = true
+edition.workspace = true
+description = "Rendezvous for agent remote control: serves the web UI, pairs a phone with an agent (WebRTC signaling) and forwards end-to-end encrypted messages when P2P fails. Never sees the token or the content."
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

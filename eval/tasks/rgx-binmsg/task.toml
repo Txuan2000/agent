@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Đổi thông báo in ra khi có kết quả khớp trong file nhị phân sang tiếng Việt, bắt đầu bằng: file nhị phân có kết quả khớp'''
+check = '''grep -qF 'file nhị phân có kết quả khớp' crates/printer/src/standard.rs && cargo check --quiet --workspace'''
+target = ["crates/printer/src/standard.rs"]

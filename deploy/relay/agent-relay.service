@@ -1,0 +1,25 @@
+# /etc/systemd/system/agent-relay.service on the Pi:
+#   sudo cp agent-relay /usr/local/bin/ && sudo cp agent-relay.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now agent-relay
+[Unit]
+Description=agent remote-control relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# LAN phones connect directly; cloudflared (on the same Pi) is the public entrance, with TLS
+Environment=RELAY_ADDR=0.0.0.0:8084
+# from android/build.sh: lets QR links open the Android app directly (verified App Link)
+#Environment=RELAY_ANDROID_SHA256=AA:BB:...
+ExecStart=/usr/local/bin/agent-relay
+Restart=always
+RestartSec=2
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target

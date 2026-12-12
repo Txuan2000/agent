@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi gõ sai tên tùy chọn, ripgrep in danh sách các tùy chọn gần giống kèm một câu dẫn bằng tiếng Anh. Dịch câu dẫn đó thành: các tùy chọn tương tự:'''
+check = '''grep -qF 'các tùy chọn tương tự: {list}' crates/core/flags/parse.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/parse.rs"]

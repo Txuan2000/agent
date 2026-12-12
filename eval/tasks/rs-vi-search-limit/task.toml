@@ -1,0 +1,3 @@
+source = "../../.."
+prompt = "Giảm số dòng kết quả tối đa mà công cụ tìm kiếm trả về cho model xuống còn 30."
+check = "grep -q 'MAX_LINES: usize = 30' crates/tools/src/search.rs && cargo check --quiet --workspace"

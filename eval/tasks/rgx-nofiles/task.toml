@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi không có file nào được tìm kiếm, ripgrep in ra một cảnh báo bằng tiếng Anh. Hãy dịch câu mở đầu của cảnh báo đó thành: Không có file nào được tìm kiếm'''
+check = '''grep -qF 'Không có file nào được tìm kiếm' crates/core/main.rs && cargo check --quiet --workspace'''
+target = ["crates/core/main.rs"]

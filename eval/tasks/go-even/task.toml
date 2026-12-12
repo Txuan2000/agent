@@ -1,0 +1,2 @@
+prompt = "IsEven gives the wrong answer. Fix it."
+check = "go test ./..."

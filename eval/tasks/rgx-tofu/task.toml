@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''OpenTofu dùng file *.tofu với cùng cú pháp như Terraform. Thêm *.tofu vào loại file tf mặc định của ripgrep.'''
+check = '''grep -Pzo '\(&\["tf"\], &\[[^)]*"\*\.tofu"' crates/ignore/src/default_types.rs > /dev/null && cargo check --quiet --workspace'''
+target = ["crates/ignore/src/default_types.rs"]

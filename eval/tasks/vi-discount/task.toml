@@ -1,0 +1,13 @@
+prompt = "Hàm tính giảm giá đang chấp nhận phần trăm giảm lớn hơn 100 hoặc âm. Hãy làm cho nó ném ValueError khi phần trăm nhỏ hơn 0 hoặc lớn hơn 100."
+check = """python -c '
+from shop.pricing import apply_discount
+assert apply_discount(200, 10) == 180
+assert apply_discount(50, 0) == 50 and apply_discount(50, 100) == 0
+for bad in (-1, 101):
+    try:
+        apply_discount(100, bad)
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("no ValueError for %d" % bad)
+'"""

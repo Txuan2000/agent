@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Trong thông tin phiên bản dài (rg --version), dòng liệt kê các tính năng được bật đang có nhãn tiếng Anh. Đổi nhãn đó thành: tính năng:'''
+check = '''grep -qF 'tính năng:{}' crates/core/flags/doc/version.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/doc/version.rs"]

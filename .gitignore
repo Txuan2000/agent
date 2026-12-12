@@ -1,0 +1,8 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.vsix
+eval/repos/
+.claude/settings.local.json
+eval/preflight/logs/

@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi chỉ tìm trong một số ít file, ripgrep tự dùng memory map vì nhanh hơn. Hãy nâng số file tối đa cho trường hợp này từ 10 lên 32.'''
+check = '''grep -qF 'paths.paths.len() <= 32' crates/core/flags/hiargs.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/hiargs.rs"]

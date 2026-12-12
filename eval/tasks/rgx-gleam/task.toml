@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Thêm loại file gleam cho các file *.gleam vào danh sách loại file mặc định của ripgrep, đúng thứ tự bảng chữ cái.'''
+check = '''grep -qF '(&["gleam"], &["*.gleam"])' crates/ignore/src/default_types.rs && cargo check --quiet --workspace'''
+target = ["crates/ignore/src/default_types.rs"]

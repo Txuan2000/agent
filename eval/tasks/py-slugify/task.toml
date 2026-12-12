@@ -1,0 +1,8 @@
+prompt = "Implement slugify in text.py as described in its docstring."
+check = """python -c '
+from text import slugify
+assert slugify("Hello, World!") == "hello-world", slugify("Hello, World!")
+assert slugify("  Rust -- is   FAST  ") == "rust-is-fast"
+assert slugify("a_b") == "a-b"
+assert slugify("---") == ""
+'"""

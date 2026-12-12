@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi ripgrep tự động giải nén file gzip, hãy dùng chương trình pigz thay cho gzip (giữ nguyên các tham số còn lại).'''
+check = '''grep -qF 'ARGS_GZIP: &[&str] = &["pigz", "-d", "-c"]' crates/cli/src/decompress.rs && cargo check --quiet --workspace'''
+target = ["crates/cli/src/decompress.rs"]

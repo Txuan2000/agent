@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Đổi chuỗi phân cách mặc định giữa các nhóm dòng ngữ cảnh (context) từ -- thành ==, ở mọi nơi định nghĩa giá trị mặc định đó.'''
+check = '''grep -qF 'b"==".to_vec()' crates/printer/src/standard.rs && grep -qF 'BString::from("==")' crates/core/flags/lowargs.rs && cargo check --quiet --workspace'''
+target = ["crates/printer/src/standard.rs", "crates/core/flags/lowargs.rs"]

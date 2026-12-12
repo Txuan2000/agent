@@ -1,0 +1,4 @@
+# Scripts and configs that run on Linux (WSL, the Pi) must keep LF line endings.
+*.sh text eol=lf
+*.service text eol=lf
+*.yml text eol=lf

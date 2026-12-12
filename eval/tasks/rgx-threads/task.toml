@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Khi người dùng không chỉ định số luồng, ripgrep tự chọn theo số nhân CPU nhưng không quá 12 luồng. Hãy nâng giới hạn tối đa này lên 16.'''
+check = '''grep -qF '.min(16)' crates/core/flags/hiargs.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/hiargs.rs"]

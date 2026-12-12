@@ -1,0 +1,21 @@
+[package]
+name = "agent-eval"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "agent-eval"
+path = "src/main.rs"
+
+[dependencies]
+agent-core.workspace = true
+agent-llm.workspace = true
+agent-project.workspace = true
+agent-tools.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true

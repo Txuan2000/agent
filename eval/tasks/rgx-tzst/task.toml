@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Cho ripgrep tự động giải nén cả các file đuôi .tzst bằng zstd, giống như với file .zst.'''
+check = '''grep -qF 'add("*.tzst", ARGS_ZSTD' crates/cli/src/decompress.rs && cargo check --quiet --workspace'''
+target = ["crates/cli/src/decompress.rs"]

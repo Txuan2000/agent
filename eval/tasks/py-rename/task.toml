@@ -1,0 +1,2 @@
+prompt = "Rename the function get_user to fetch_user everywhere in the project, including all call sites."
+check = "! grep -rq get_user --include=*.py . && python -c 'import users, api, report; assert api.handler(1) == {\"id\": 1, \"name\": \"user1\"}; assert report.names([1, 2]) == [\"user1\", \"user2\"]'"

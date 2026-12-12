@@ -1,0 +1,3 @@
+source = "../../.."
+prompt = "Mỗi lần đọc file, agent chỉ nên hiển thị 150 dòng thay vì 200. Sửa cả code lẫn phần mô tả công cụ trong system prompt cho khớp."
+check = "grep -q 'READ_WINDOW: usize = 150' crates/tools/src/lib.rs && grep -q '150 lines' crates/core/src/prompt.rs && ! grep -q '200 lines' crates/core/src/prompt.rs && cargo check --quiet --workspace"

@@ -1,0 +1,8 @@
+# ~/.cloudflared/config.yml on the Pi (after `cloudflared tunnel login` and
+# `cloudflared tunnel create agent-rc`; then `cloudflared tunnel route dns agent-rc rc.example.com`).
+tunnel: agent-rc
+credentials-file: /home/pi/.cloudflared/<TUNNEL-ID>.json
+ingress:
+  - hostname: rc.example.com
+    service: http://127.0.0.1:8084   # agent-relay; WebSockets pass through
+  - service: http_status:404

@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Thêm alias hyperlink cho trình soạn thảo Zed với mẫu zed://file{path}:{line}:{column}. Danh sách alias phải giữ đúng thứ tự sắp xếp.'''
+check = '''grep -qF '("zed", "zed://file{path}:{line}:{column}")' crates/printer/src/hyperlink_aliases.rs && cargo test --quiet -p grep-printer --lib is_sorted'''
+target = ["crates/printer/src/hyperlink_aliases.rs"]

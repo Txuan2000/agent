@@ -1,0 +1,2 @@
+prompt = "The crate does not compile. Fix the error in average() without changing its signature."
+check = "cargo test --quiet"

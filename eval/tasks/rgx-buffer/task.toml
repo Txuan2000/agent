@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Tăng kích thước bộ đệm mặc định mà ripgrep dùng khi đọc dữ liệu để tìm kiếm, từ 64 KB lên 256 KB.'''
+check = '''grep -qE 'DEFAULT_BUFFER_CAPACITY: usize = (256 \* \(1 << 10\)|256 \* 1024|262144)' crates/searcher/src/line_buffer.rs && cargo check --quiet --workspace'''
+target = ["crates/searcher/src/line_buffer.rs"]

@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Trong phần thống kê in ra khi dùng --stats, dịch dòng cho biết số file đã được tìm kiếm thành: file đã tìm kiếm (giữ nguyên con số đứng trước).'''
+check = '''grep -qF '{searches} file đã tìm kiếm' crates/core/main.rs && cargo check --quiet --workspace'''
+target = ["crates/core/main.rs"]

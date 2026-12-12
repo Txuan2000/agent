@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''Ngoài .rgignore, ripgrep cũng nên đọc luật bỏ qua file từ .agentignore theo đúng cách đó.'''
+check = '''grep -qF 'add_custom_ignore_filename(".agentignore")' crates/core/flags/hiargs.rs && cargo check --quiet --workspace'''
+target = ["crates/core/flags/hiargs.rs"]

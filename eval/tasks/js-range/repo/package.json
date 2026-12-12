@@ -1,0 +1,5 @@
+{
+  "name": "range-demo",
+  "version": "1.0.0",
+  "main": "lib/range.js"
+}

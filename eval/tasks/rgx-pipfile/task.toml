@@ -1,0 +1,4 @@
+source = "../../repos/ripgrep"
+prompt = '''File Pipfile của Python viết bằng định dạng TOML. Hãy thêm Pipfile vào loại file toml mặc định của ripgrep.'''
+check = '''grep -qP '\(&\["toml"\], &\[[^)]*"Pipfile"' crates/ignore/src/default_types.rs && cargo check --quiet --workspace'''
+target = ["crates/ignore/src/default_types.rs"]

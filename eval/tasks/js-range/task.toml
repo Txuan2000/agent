@@ -1,0 +1,2 @@
+prompt = "range(n) in lib/range.js should return [0, 1, ..., n-1] but returns one element too many. Fix it."
+check = "node -e \"const {range}=require('./lib/range'); const a=JSON.stringify(range(3)); if (a!=='[0,1,2]' || range(0).length!==0) { console.error(a); process.exit(1) }\""
