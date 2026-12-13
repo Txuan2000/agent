@@ -14,7 +14,7 @@ pub fn search(ctx: &Ctx, pattern: &str, glob: Option<&str>, files_only: bool) ->
     let glob = glob.filter(|g| !matches!(g.trim(), "" | "true" | "false" | "null" | "*" | "**"));
     let paths = files(ctx, glob)?;
     if let (Some(g), true) = (glob, paths.is_empty()) {
-        return Ok(format!("glob {g:?} matches no project file; omit glob or use one like \"*.rs\" or \"src/**\""));
+        return Ok(format!("glob {g:?} matches no readable file; omit glob or use one like \"*.rs\" or \"src/**\""));
     }
     let mut searcher = SearcherBuilder::new().line_number(true).binary_detection(BinaryDetection::quit(0)).build();
     let (mut out, mut total, mut nfiles) = (Vec::new(), 0usize, 0usize);
@@ -53,27 +53,26 @@ pub fn search(ctx: &Ctx, pattern: &str, glob: Option<&str>, files_only: bool) ->
     Ok(s)
 }
 
-/// Project files under `glob`, minus .gitignore'd and denied ones, as (path, display path).
+/// Readable files under each configured root and `glob`, minus ignored and denied files.
 fn files(ctx: &Ctx, glob: Option<&str>) -> Result<Vec<(PathBuf, String)>> {
-    let mut walk = WalkBuilder::new(&ctx.root);
-    walk.require_git(false); // honour .gitignore in non-git projects too
-    if let Some(g) = glob {
-        let mut ob = OverrideBuilder::new(&ctx.root);
-        ob.add(g).with_context(|| format!("invalid glob {g:?}"))?;
-        walk.overrides(ob.build()?);
+    let mut result = Vec::new();
+    for root in ctx.read_roots() {
+        let mut walk = WalkBuilder::new(root);
+        walk.require_git(false); // honour .gitignore in non-git projects too
+        if let Some(g) = glob {
+            let mut ob = OverrideBuilder::new(root);
+            ob.add(g).with_context(|| format!("invalid glob {g:?}"))?;
+            walk.overrides(ob.build()?);
+        }
+        result.extend(walk.build().filter_map(Result::ok)
+            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+            .filter(|e| !ctx.is_denied(e.path().strip_prefix(root).unwrap_or(e.path())))
+            .map(|e| (e.path().to_path_buf(), ctx.rel(e.path()))));
     }
-    Ok(walk
-        .build()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-        .filter(|e| !ctx.is_denied(e.path().strip_prefix(&ctx.root).unwrap_or(e.path())))
-        .map(|e| (e.path().to_path_buf(), ctx.rel(e.path())))
-        .collect())
+    Ok(result)
 }
 
-/// A model that types `rg PATTERN [PATH]` or `grep -rn PATTERN` into `run` gets the read-only
-/// search tool instead of an approval prompt. Anything with side effects (`;`, `&&` after the
-/// command, redirection, substitution) stays a `run` call.
+/// Parse a simple grep/rg command into the structured search tool.
 pub fn search_alias(command: &str, root: &Path) -> Option<ToolCall> {
     let words = shell_words(command)?;
     let mut w: &[String] = &words;

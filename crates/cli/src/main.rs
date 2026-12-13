@@ -305,7 +305,7 @@ const REPO_TEMPLATE: &str = r#"# Agent settings for this repo. They override the
 # Uncomment to change a value. Unknown keys are rejected.
 
 # verify = "npx tsc --noEmit"   # must pass before the agent may finish; default: detected; "" disables
-# allow = ["git status", "git diff", "git log", "ls", "pwd"]   # commands run without asking
+# allow = ["git status", "git diff", "git log", "pwd"]   # commands run without asking; use read for cat/ls/rg
 # plan = false                  # planning turn first (did not help in eval)
 # repo_map = true               # file/definition map in the prompt
 # code_mode = true              # `code` tool: several reads/edits per turn (default on)
@@ -332,6 +332,8 @@ const USER_TEMPLATE: &str = r#"# Agent settings shared by every repo. A repo's .
 # model = "coding"               # model name the server expects
 # api_key_env = "DNG_GATEWAY_KEY" # environment variable holding the key (never the key itself)
 # provider = "openai"            # default: "llama" for a 127.0.0.1/localhost server, "openai" otherwise
+# read_only_dirs = ["D:/reference"] # extra directories the agent may read/search; writes stay in the project
+# read_all = false               # permit read commands anywhere on the project drive (still blocks secrets)
 # context_limit = 100000         # set it: an OpenAI-compatible server does not report n_ctx
 
 [serve]                         # used by `agent serve`

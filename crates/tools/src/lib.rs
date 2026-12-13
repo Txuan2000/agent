@@ -4,11 +4,13 @@
 mod code;
 mod edit;
 mod map;
+mod read;
 mod run;
 mod search;
 
 pub use edit::unified;
 pub use map::repo_map;
+pub use read::read_alias;
 pub use search::search_alias;
 
 use anyhow::{Context, Result, bail};
@@ -37,6 +39,8 @@ pub enum ToolCall {
     Edit { path: String, search: String, replace: String },
     /// Run a bash command in the project root.
     Run { command: String },
+    /// Run a restricted, read-only shell command such as cat, ls, rg, grep, head, or tail.
+    Read { command: String },
     /// Code mode: a block of `repo.read/search` and `edit.*` calls run in one turn.
     Code { script: String },
     /// Finish the task.
@@ -50,6 +54,7 @@ impl ToolCall {
             Self::ReadFile { .. } => "read_file",
             Self::Edit { .. } => "edit",
             Self::Run { .. } => "run",
+            Self::Read { .. } => "read",
             Self::Code { .. } => "code",
             Self::Done { .. } => "done",
         }
@@ -113,6 +118,8 @@ const ALLOW_ENV_SUFFIX: &[&str] = &[".example", ".sample", ".template"];
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub root: PathBuf,
+    read_roots: Vec<PathBuf>,
+    read_all: bool,
     pub bash: PathBuf,
     pub run_timeout: Duration,
     pub max_output: usize,
@@ -121,16 +128,28 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(root: &Path, bash: PathBuf, run_timeout: Duration, max_output: usize) -> Result<Self> {
+        Self::new_with_read_roots(root, &[], false, bash, run_timeout, max_output)
+    }
+
+    pub fn new_with_read_roots(root: &Path, extra_read_roots: &[PathBuf], read_all: bool, bash: PathBuf, run_timeout: Duration, max_output: usize) -> Result<Self> {
         let mut b = GlobSetBuilder::new();
         for p in DENY {
             b.add(GlobBuilder::new(p).case_insensitive(true).build()?);
         }
-        let root = std::path::absolute(root).context("cannot resolve project root")?;
-        Ok(Self { root, bash, run_timeout, max_output, deny: b.build()? })
+        let root = std::fs::canonicalize(root).context("cannot resolve project root")?;
+        let mut read_roots = vec![root.clone()];
+        for path in extra_read_roots {
+            let path = if path.is_absolute() { path.clone() } else { root.join(path) };
+            let path = std::fs::canonicalize(&path).with_context(|| format!("cannot resolve read_only_dirs entry {}", path.display()))?;
+            anyhow::ensure!(path.is_dir(), "read_only_dirs entry {} is not a directory", path.display());
+            if !read_roots.contains(&path) { read_roots.push(path); }
+        }
+        Ok(Self { root, read_roots, read_all, bash, run_timeout, max_output, deny: b.build()? })
     }
 
     pub fn is_denied(&self, rel: &Path) -> bool {
         let name = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name == ".env" || name.starts_with(".env.local.") { return true; }
         if name.starts_with(".env.") && ALLOW_ENV_SUFFIX.iter().any(|s| name.ends_with(s)) {
             return false;
         }
@@ -142,7 +161,7 @@ impl Ctx {
         let p = Path::new(rel);
         let joined = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
         let mut out = PathBuf::new();
-        // shortcut: lexical check only, a symlink inside the project can still point outside; add canonicalize if repos with symlinks matter
+        // Normalize lexical traversal first, then canonicalize below to reject symlinks escaping the project.
         for c in joined.components() {
             match c {
                 Component::ParentDir => {
@@ -154,16 +173,49 @@ impl Ctx {
                 c => out.push(c),
             }
         }
-        let Ok(inside) = out.strip_prefix(&self.root) else { bail!("path {rel} is outside the project") };
+        let checked = if out.exists() {
+            std::fs::canonicalize(&out).with_context(|| format!("cannot resolve {rel}"))?
+        } else {
+            let parent = out.parent().context("path has no parent")?;
+            std::fs::canonicalize(parent).with_context(|| format!("cannot resolve parent of {rel}"))?.join(out.file_name().context("path has no filename")?)
+        };
+        let Ok(inside) = checked.strip_prefix(&self.root) else { bail!("path {rel} is outside the project") };
         if self.is_denied(inside) {
             bail!("access to {rel} is blocked (secrets or VCS internals)");
         }
-        Ok(out)
+        Ok(checked)
+    }
+
+    /// Resolve a path for reading. Extra roots are read-only and must be named by absolute path.
+    pub fn resolve_read(&self, path: &str) -> Result<PathBuf> {
+        if let Ok(p) = self.resolve(path) { return Ok(p); }
+        let requested = Path::new(path);
+        anyhow::ensure!(requested.is_absolute(), "path {path} is outside the project; use an absolute path under a configured read_only_dirs entry");
+        let canonical = std::fs::canonicalize(requested).with_context(|| format!("cannot resolve {path}"))?;
+        for root in self.read_roots.iter().skip(1) {
+            if let Ok(rel) = canonical.strip_prefix(root) {
+                anyhow::ensure!(!self.is_denied(rel), "access to {path} is blocked (secrets or VCS internals)");
+                return Ok(canonical);
+            }
+        }
+        if self.read_all {
+            let same_drive = canonical.components().next() == self.root.components().next();
+            anyhow::ensure!(same_drive, "read_all permits paths only on the project drive");
+            let mut rel = PathBuf::new();
+            for component in canonical.components() {
+                if !matches!(component, Component::Prefix(_) | Component::RootDir) { rel.push(component.as_os_str()); }
+            }
+            anyhow::ensure!(!self.is_denied(&rel), "access to {path} is blocked (secrets or VCS internals)");
+            return Ok(canonical);
+        }
+        anyhow::bail!("path {path} is outside the project and configured read-only directories")
     }
 
     pub fn rel(&self, p: &Path) -> String {
         p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
     }
+
+    pub fn read_roots(&self) -> &[PathBuf] { &self.read_roots }
 }
 
 pub async fn execute(call: &ToolCall, ctx: &Ctx, cancel: &CancellationToken) -> ToolOutput {
@@ -172,6 +224,7 @@ pub async fn execute(call: &ToolCall, ctx: &Ctx, cancel: &CancellationToken) -> 
         ToolCall::ReadFile { path, start, end } => read_file(ctx, path, *start, *end).map(ToolOutput::ok),
         ToolCall::Edit { path, search, replace } => edit::edit(ctx, path, search, replace),
         ToolCall::Run { command } => run::run(ctx, command, cancel).await,
+        ToolCall::Read { command } => read::run(ctx, command, cancel).await,
         ToolCall::Done { summary } => Ok(ToolOutput::ok(summary.clone())),
         ToolCall::Code { script } => Ok(code::run(ctx, script)),
     };
@@ -179,7 +232,7 @@ pub async fn execute(call: &ToolCall, ctx: &Ctx, cancel: &CancellationToken) -> 
 }
 
 fn read_file(ctx: &Ctx, path: &str, start: Option<usize>, end: Option<usize>) -> Result<String> {
-    let p = ctx.resolve(path)?;
+    let p = ctx.resolve_read(path)?;
     let bytes = std::fs::read(&p).with_context(|| format!("cannot read {path}"))?;
     if bytes.contains(&0) {
         bail!("{path} looks like a binary file");

@@ -3,6 +3,7 @@
 use agent_core::{AdvisorRequest, Delta, Event, ToolCall, Ui};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -161,6 +162,7 @@ pub fn call_label(call: &ToolCall) -> String {
             }
         }
         ToolCall::Run { command } => command.clone(),
+        ToolCall::Read { command } => command.clone(),
         ToolCall::Done { .. } => String::new(),
         ToolCall::Code { script } => format!("{} calls", script.lines().filter(|l| l.contains("repo.") || l.contains("edit.")).count()),
     };
@@ -180,6 +182,14 @@ pub struct Term {
     /// Files changed and the last verification result in the current task, for the closing status.
     edited: Vec<String>,
     verified: Option<bool>,
+    input: Option<ApprovalInput>,
+}
+
+#[derive(Clone)]
+pub struct ApprovalInput {
+    pub mode: Arc<AtomicBool>,
+    pub approvals: Arc<Mutex<std::sync::mpsc::Receiver<String>>>,
+    pub prompts: tokio::sync::mpsc::UnboundedSender<Option<String>>,
 }
 
 /// Closing status of a task, so the user knows whether to step in: eval showed the 4B model often
@@ -206,7 +216,46 @@ fn footer(edited: &[String], verified: Option<bool>, failed: Option<&str>) -> St
 
 impl Term {
     pub fn new(yes: bool) -> Self {
-        Self { yes, advisors: agent_project::Config::default().advisors(), reasoning: false, ctx: 0, spinner: None, edited: Vec::new(), verified: None }
+        Self { yes, advisors: agent_project::Config::default().advisors(), reasoning: false, ctx: 0, spinner: None, edited: Vec::new(), verified: None, input: None }
+    }
+
+    pub fn set_input(&mut self, input: ApprovalInput) { self.input = Some(input); }
+
+    pub fn confirm(&mut self, question: &str, default_yes: bool) -> bool {
+        self.quiet();
+        let options = if default_yes { "[Y/n]" } else { "[y/N]" };
+        eprint!("{} {} {} ", yellow("?"), bold(question), dim(options));
+        let _ = std::io::stderr().flush();
+        if let Some(input) = self.input.clone() {
+            input.mode.store(true, Ordering::SeqCst);
+            let answer = loop {
+                let Ok(line) = input.approvals.lock().unwrap().recv() else { break default_yes };
+                match line.trim().to_lowercase().as_str() {
+                    "y" | "yes" => break true,
+                    "n" | "no" | "" => break default_yes,
+                    _ => {
+                        if line.split_whitespace().next() == Some("/config") {
+                            eprintln!("  {}", dim("/config cannot be queued while a task is running; try again after it finishes"));
+                        } else {
+                            let _ = input.prompts.send(Some(line));
+                            eprintln!("  {}", dim("prompt queued; answer this question with y or n"));
+                        }
+                        eprint!("{} {} {} ", yellow("?"), bold(question), dim(options));
+                        let _ = std::io::stderr().flush();
+                    }
+                }
+            };
+            input.mode.store(false, Ordering::SeqCst);
+            answer
+        } else {
+            let mut line = String::new();
+            if std::io::stdin().lock().read_line(&mut line).is_err() { return false; }
+            match line.trim().to_lowercase().as_str() {
+                "y" | "yes" => true,
+                "n" | "no" | "" => default_yes,
+                _ => false,
+            }
+        }
     }
 
     /// Must run before anything is printed, or the spinner thread and the output interleave.
@@ -323,10 +372,7 @@ impl Ui for Term {
         for l in o.text.lines() {
             eprintln!("  {} {l}", dim("│"));
         }
-        eprint!("{} {} {} ", yellow("?"), bold(&format!("Send it to {who}?")), dim("[y/N]"));
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        if std::io::stdin().lock().read_line(&mut line).is_err() || !line.trim().eq_ignore_ascii_case("y") {
+        if !self.confirm(&format!("Send it to {who}?"), false) {
             return None;
         }
         self.send_advice(&o.text)
@@ -338,10 +384,7 @@ impl Ui for Term {
             return true;
         }
         let ToolCall::Run { command } = call else { return true };
-        eprint!("{} {} {} ", yellow("?"), bold(&format!("Allow `{command}`?")), dim("[y/N]"));
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        std::io::stdin().lock().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+        self.confirm(&format!("Allow `{command}`?"), false)
     }
 }
 

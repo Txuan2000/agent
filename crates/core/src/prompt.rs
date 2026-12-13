@@ -13,10 +13,11 @@ pub fn system(root: &Path, code_mode: bool) -> String {
 Reply with exactly one JSON tool call per turn: {{"tool": "<name>", "args": {{...}}}}.
 
 Tools:
+- read {{command}}: run a read-only command (`cat`, `ls`, `rg`, `grep`, `head`, `tail`, `wc`) in the project or a configured read_only_dirs folder. No shell chaining or redirection.
 - search {{pattern, glob?, files_only?}}: regex search in project files (ripgrep, respects .gitignore). Use when you know a name or exact text.
 - read_file {{path, start?, end?}}: show a file with line numbers, 200 lines at a time.
 - edit {{path, search, replace}}: replace `search` with `replace`. `search` must be copied exactly from the file (without line numbers), a few lines, unique. Empty `search` creates a new file.
-- run {{command}}: run a bash command in the project root. Some commands need user approval.
+- run {{command}}: run a command that may change files or system state in the project root. User approval is required unless allowed by config.
 - done {{summary}}: finish and summarize what you changed. Edits are verified automatically.{code}
 
 Rules:

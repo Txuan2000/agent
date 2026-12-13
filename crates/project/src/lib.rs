@@ -28,6 +28,10 @@ pub struct Config {
     pub plan: bool,
     /// Commands the `run` tool may execute without asking (exact, or followed by arguments).
     pub allow: Vec<String>,
+    /// Additional directories the agent may read and search. Writes remain confined to the project.
+    pub read_only_dirs: Vec<PathBuf>,
+    /// Permit read commands to access any path on the project's drive, except denied secrets.
+    pub read_all: bool,
     pub max_turns: u32,
     pub max_verify_attempts: u32,
     pub run_timeout_secs: u64,
@@ -304,7 +308,9 @@ impl Default for Config {
             api_key_literal: None,
             verify: None,
             plan: false,
-            allow: ["git status", "git diff", "git log", "ls", "pwd"].map(String::from).to_vec(),
+            allow: ["git status", "git diff", "git log", "pwd"].map(String::from).to_vec(),
+            read_only_dirs: Vec::new(),
+            read_all: false,
             max_turns: 25,
             max_verify_attempts: 3,
             run_timeout_secs: 120,
@@ -439,7 +445,11 @@ impl Project {
         let file = root.join(".agent").join("config.toml");
         let mut table = read_table(user_config)?;
         let accept_all = table.get("accept_all").and_then(|v| v.as_bool()).unwrap_or(false);
-        merge(&mut table, read_table(&file)?);
+        let mut repo_table = read_table(&file)?;
+        // A checked-out repo must not grant itself access to arbitrary user directories.
+        repo_table.remove("read_only_dirs");
+        repo_table.remove("read_all");
+        merge(&mut table, repo_table);
         let mut config = Config::deserialize(table).with_context(|| format!("invalid config in {} or {}", user_config.display(), file.display()))?;
         config.accept_all = accept_all;
         // `model = "provider/id"` from providers.json supplies server and key

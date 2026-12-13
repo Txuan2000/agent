@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 /// Max chars of one tool result fed back to the model (~1.5K tokens).
 const MAX_OUTPUT: usize = 5000;
-/// An identical tool call seen this many times before ends the session as stuck.
+/// Allow one recovery turn after the duplicate-call warning before ending a stuck task.
 const MAX_REPEATS: usize = 3;
 /// Repo map budget in the system prompt (~1.5K tokens of the 16K context).
 const REPO_MAP_CHARS: usize = 5000;
@@ -449,7 +449,13 @@ fn map_truncated(project: &Project) -> bool {
 pub fn system_prompt(project: &Project) -> String {
     let verify = project.verify_command();
     let map = repo_map_text(project);
-    prompt::system(&project.root, project.config.code_mode) + &prompt::project(&project.stacks(), verify.as_deref(), project.agents_md().as_deref(), map.as_deref())
+    let mut system = prompt::system(&project.root, project.config.code_mode);
+    if project.config.read_all {
+        system.push_str("\nRead permission: read_all is enabled; read commands may open paths anywhere on this drive, except blocked secrets and VCS internals.\n");
+    } else if !project.config.read_only_dirs.is_empty() {
+        system.push_str(&format!("\nAdditional read-only directories: {}\n", project.config.read_only_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+    }
+    system + &prompt::project(&project.stacks(), verify.as_deref(), project.agents_md().as_deref(), map.as_deref())
 }
 
 pub async fn run<L: Llm>(llm: &L, project: &Project, store: &Store, ui: &mut dyn Ui, task: &str, cancel: &CancellationToken) -> Result<(i64, Outcome)> {
@@ -595,7 +601,7 @@ Continue from here. Re-read a file before editing it."
 
     async fn run(&mut self, msgs: &mut Vec<Message>, task: &str) -> Result<Outcome> {
         let cfg = self.project.config.clone();
-        let ctx = Ctx::new(&self.project.root, self.project.bash(), Duration::from_secs(cfg.run_timeout_secs), MAX_OUTPUT)?;
+        let ctx = Ctx::new_with_read_roots(&self.project.root, &cfg.read_only_dirs, cfg.read_all, self.project.bash(), Duration::from_secs(cfg.run_timeout_secs), MAX_OUTPUT)?;
         let schema = agent_tools::schema_for(cfg.code_mode);
         let verify = self.project.verify_command();
         // first error line of every failed verification, to tell the model what it already tried
@@ -669,8 +675,7 @@ Continue from here. Re-read a file before editing it."
             msgs.push(Message::assistant(r.content.clone()));
             counted = msgs.len();
             let call: ToolCall = match serde_json::from_str(&r.content) {
-                // eval: 57 rg/grep commands typed into `run` were denied, wasting turns
-                Ok(ToolCall::Run { command }) => agent_tools::search_alias(&command, &ctx.root).unwrap_or(ToolCall::Run { command }),
+                Ok(ToolCall::Run { command }) => agent_tools::read_alias(&command).unwrap_or(ToolCall::Run { command }),
                 Ok(c) => c,
                 Err(e) => {
                     msgs.push(Message::user(format!("Invalid tool call ({e}). Reply with exactly one JSON tool call.")));
@@ -681,7 +686,7 @@ Continue from here. Re-read a file before editing it."
             let repeats = history.iter().filter(|(c, e)| *c == call && *e == edits).count();
             history.push((call.clone(), edits));
             self.emit(Event::ToolCall { call: call.clone() });
-            if repeats >= MAX_REPEATS {
+            if repeats > MAX_REPEATS {
                 return Ok(self.fail(format!("stuck: made the same {} call {} times", call.name(), repeats + 1)));
             }
 
@@ -726,7 +731,12 @@ Continue from here. Re-read a file before editing it."
             }
 
             let needs_ok = matches!(&call, ToolCall::Run { command } if !is_allowed(command, &allow));
-            let out = if repeats > 0 {
+            let out = if repeats >= MAX_REPEATS {
+                ToolOutput::err(format!(
+                    "You have repeated this exact {} call {} times. This attempt was not run. Use the result already in the conversation, choose a different path or line range, or finish the task; do not repeat this call again.",
+                    call.name(), repeats + 1
+                ))
+            } else if repeats > 0 {
                 // eval: warning but still running repeats let the model loop on the same empty search
                 ToolOutput::err("Not run: you already made this exact call and nothing was edited since, so the result would be the same. Use the earlier result, or make a different call (another pattern, read_file, edit).")
             } else if needs_ok && !self.ui.approve(&call) {
@@ -1253,14 +1263,15 @@ mod tests {
         let (p, store) = setup(None);
         const A: &str = r#"{"tool":"search","args":{"pattern":"x"}}"#;
         const B: &str = r#"{"tool":"search","args":{"pattern":"x","files_only":true}}"#;
-        let llm = Fake { replies: RefCell::new(vec![A, B, A, B, A, B, A]), seen: RefCell::new(vec![]) };
+        let llm = Fake { replies: RefCell::new(vec![A, B, A, B, A, B, A, B, A]), seen: RefCell::new(vec![]) };
         let mut ui = Rec { events: vec![], approve: false, busy: vec![], asked: vec![], reply: None };
         let (_, out) = run(&llm, &p, &store, &mut ui, "t", &CancellationToken::new()).await.unwrap();
         assert!(matches!(out, Outcome::Failed(ref r) if r.starts_with("stuck")), "{out:?}");
         let seen = llm.seen.borrow();
         assert!(!seen[2].last().unwrap().content.contains("already made"));
         assert!(seen[3].last().unwrap().content.contains("Not run: you already made this exact call"));
-        assert_eq!(seen.len(), 7);
+        assert!(seen[6].last().unwrap().content.contains("do not repeat this call again"));
+        assert_eq!(seen.len(), 9);
     }
 
     #[tokio::test]

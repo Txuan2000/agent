@@ -9,6 +9,7 @@ use agent_project::Project;
 use anyhow::Result;
 use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
 const HELP: &str = "\
@@ -20,6 +21,9 @@ const HELP: &str = "\
   /undo            restore the files changed by the last task
   /plan on|off     planning turn before acting
   /accept-all [on|off]  run every command without asking (this session; accept_all in the user config keeps it)
+  /read-all            grant read-only access to any path on this drive for this session
+  /bash <command>      run a bash command now (normal command approval applies)
+  Prompts typed while a task runs are queued and handled next.
   /ask <question>  ask the cloud advisor (needs cloud = true; you see and approve exactly what is sent)
   /review          ask the cloud advisor whether the last task's change does what it asked (same approval);
                    when it approves, it offers a lesson to save for similar requests
@@ -35,7 +39,7 @@ const HELP: &str = "\
   ↑/↓ history, Ctrl+R search, ←/→ Home End to edit (in a console; Git Bash runs the agent via winpty).";
 
 /// Built-in commands, for completion (skills are added at each prompt).
-const COMMANDS: &[&str] = &["/accept-all", "/ask", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/review", "/serve", "/skills", "/status", "/stop", "/undo"];
+const COMMANDS: &[&str] = &["/accept-all", "/ask", "/bash", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/review", "/serve", "/skills", "/status", "/stop", "/undo"];
 
 /// Slash-command completion (Tab) and an inline grey suggestion of the first match (→ accepts it).
 struct Hints {
@@ -207,6 +211,7 @@ struct Repl {
     rc: Option<Arc<agent_rc::Rc>>,
     /// Tasks typed on the phone, read by the main loop.
     remote_tx: tokio::sync::mpsc::UnboundedSender<agent_rc::Command>,
+    running: Arc<AtomicBool>,
 }
 
 impl Repl {
@@ -423,7 +428,7 @@ impl Repl {
         eprintln!("{} {}\n{answer}\n", cyan("✦"), bold("Review from the cloud advisor"));
         // approved: offer the lesson for later tasks (the user decides what the agent keeps)
         if let Some(lesson) = agent_core::review_lesson(&answer) {
-            if confirm(&format!("Save this lesson to .agent/lessons.md?\n  {lesson}\n")) {
+            if self.term.confirm(&format!("Save this lesson to .agent/lessons.md?\n  {lesson}\n"), true) {
                 match agent_core::lessons::append(&self.project.root, &lesson, &task) {
                     Ok(()) => eprintln!("{}", dim("  saved; similar requests will get it")),
                     Err(e) => eprintln!("  {}", red(&format!("cannot save the lesson: {e}"))),
@@ -440,7 +445,7 @@ impl Repl {
                     for pl in &plans {
                         eprint!("{}{}", ui::result_block(&pl.rel, 1, dim), ui::diff_block(&pl.diff(), 40));
                     }
-                    if confirm(&format!("Apply the reviewer's {} edit(s)? (/undo reverts them)", edits.len())) {
+                    if self.term.confirm(&format!("Apply the reviewer's {} edit(s)? (/undo reverts them)", edits.len()), true) {
                         match agent_core::apply_planned(&self.project, &self.store, &plans) {
                             Ok(files) => {
                                 eprintln!("{} {}", green("✓"), dim(&format!("applied to {}", files.join(", "))));
@@ -472,8 +477,9 @@ impl Repl {
 
     fn reload(&mut self) {
         match Project::open(&self.project.root) {
-            Ok(p) => {
+            Ok(mut p) => {
                 let old = &self.project.config;
+                p.config.read_all |= old.read_all;
                 let changed_server = (&p.config.server, &p.config.model, &p.config.api_key_env, p.config.provider) != (&old.server, &old.model, &old.api_key_env, old.provider);
                 if p.config.accept_all != old.accept_all {
                     self.term.yes = p.config.accept_all;
@@ -535,6 +541,7 @@ impl Repl {
                 self.reload();
             }
             "/ask" => self.ask(line.trim_start_matches("/ask").trim()),
+            "/bash" => self.bash(line.trim_start_matches("/bash").trim()).await,
             "/review" => self.review().await,
             "/lessons" => {
                 let all = agent_core::lessons::load(&self.project.root);
@@ -559,8 +566,10 @@ impl Repl {
                 }
             }
             "/undo" => {
-                if let Err(e) = crate::undo(&self.project, false) {
-                    eprintln!("  {}", red(&format!("{e:#}")));
+                if self.term.confirm("Undo the last task's file changes?", false) {
+                    if let Err(e) = crate::undo(&self.project, true) {
+                        eprintln!("  {}", red(&format!("{e:#}")));
+                    }
                 }
             }
             _ => eprintln!("  unknown command {cmd}; /help lists them"),
@@ -575,6 +584,7 @@ impl Repl {
             return;
         }
         let token = CancellationToken::new();
+        self.running.store(true, Ordering::SeqCst);
         *self.current.lock().unwrap() = Some(token.clone());
         let text = match self.carry.take() {
             Some(c) => format!("{c}\n\n{text}"),
@@ -587,6 +597,7 @@ impl Repl {
             }
             None => agent_core::run_in(&self.client, &self.project, &self.store, &mut self.term, &mut self.history, &text, &token).await,
         };
+        self.running.store(false, Ordering::SeqCst);
         *self.current.lock().unwrap() = None;
         // the phone's single Send/Stop button needs to know the task ended, however it ended
         if let Some(rc) = &self.rc {
@@ -607,12 +618,50 @@ impl Repl {
             Err(e) => eprintln!("  {}", red(&format!("{e:#}"))),
         }
     }
+
+    async fn bash(&mut self, command: &str) {
+        if command.is_empty() {
+            eprintln!("  usage: /bash <command>");
+            return;
+        }
+        let call = agent_core::ToolCall::Run { command: command.to_string() };
+        let mut allow = self.project.config.allow.clone();
+        allow.extend(self.project.verify_command());
+        if !agent_core::is_allowed(command, &allow) && !self.term.approve(&call) {
+            eprintln!("  {}", yellow("command denied"));
+            return;
+        }
+        let cfg = &self.project.config;
+        let ctx = match agent_tools::Ctx::new_with_read_roots(
+            &self.project.root,
+            &cfg.read_only_dirs,
+            cfg.read_all,
+            self.project.bash(),
+            std::time::Duration::from_secs(cfg.run_timeout_secs),
+            4000,
+        ) {
+            Ok(ctx) => ctx,
+            Err(e) => return eprintln!("  {}", red(&format!("{e:#}"))),
+        };
+        let token = CancellationToken::new();
+        self.running.store(true, Ordering::SeqCst);
+        *self.current.lock().unwrap() = Some(token.clone());
+        self.term.busy(Some(&format!("Running {command}")));
+        let out = agent_tools::execute(&call, &ctx, &token).await;
+        self.running.store(false, Ordering::SeqCst);
+        self.term.busy(None);
+        *self.current.lock().unwrap() = None;
+        let output = out.text.trim_end();
+        eprintln!("{}", if out.is_error { red(output) } else { dim(output) });
+        self.keep(format!("Direct bash command: {command}\nOutput:\n{}", agent_tools::truncate(output, 1600)));
+    }
 }
 
 pub async fn run(project: Project) -> Result<()> {
     ui::init();
     let client = crate::client(&project.config)?;
     let current: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+    let running = Arc::new(AtomicBool::new(false));
     let (remote_tx, mut remote_rx) = tokio::sync::mpsc::unbounded_channel::<agent_rc::Command>();
     let mut repl = Repl {
         store: Store::open(&Store::default_path())?,
@@ -625,6 +674,7 @@ pub async fn run(project: Project) -> Result<()> {
         current: current.clone(),
         rc: None,
         remote_tx,
+        running: running.clone(),
     };
     repl.term.advisors = repl.project.config.advisors();
     repl.term.yes = repl.project.config.accept_all;
@@ -651,37 +701,49 @@ pub async fn run(project: Project) -> Result<()> {
         }
     });
 
-    // The terminal is read on its own thread, one line per request, so a task typed on the phone
-    // (/rc) can run while the prompt waits. No read is pending while a terminal task runs, so its
-    // approvals can still read stdin.
-    let (want_tx, want_rx) = std::sync::mpsc::channel::<Vec<crate::skills::Skill>>();
+    // A single reader owns stdin. Lines typed while the agent runs queue for the next task;
+    // approval answers are routed separately so the reader and approval prompt never race.
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    let (approval_tx, approval_rx) = std::sync::mpsc::channel::<String>();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let approval_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    repl.term.set_input(ui::ApprovalInput { mode: approval_mode.clone(), approvals: Arc::new(Mutex::new(approval_rx)), prompts: line_tx.clone() });
+    let root = repl.project.root.clone();
+    let running_input = running.clone();
     std::thread::spawn(move || {
         let mut input_reader = Input::new();
-        while let Ok(skills) = want_rx.recv() {
+        loop {
+            let skills = crate::skills::discover(&root);
             input_reader.set_commands(&skills);
-            if line_tx.send(input_reader.read()).is_err() {
+            let Some(line) = input_reader.read() else {
+                let _ = line_tx.send(None);
                 break;
+            };
+            if approval_mode.load(std::sync::atomic::Ordering::SeqCst) {
+                if approval_tx.send(line).is_err() { break; }
+            } else {
+                let task_running = running_input.load(Ordering::SeqCst);
+                let pause_after = !task_running && line.split_whitespace().next() == Some("/config");
+                if task_running {
+                    if line.split_whitespace().next() == Some("/config") {
+                        eprintln!("{}", dim("  /config cannot be queued while a task is running; enter it again after the task"));
+                        continue;
+                    }
+                    eprintln!("{}", dim("  prompt queued for after the current task"));
+                }
+                if line_tx.send(Some(line)).is_err() { break; }
+                // These commands use stdin themselves or open an editor, so let them own the console.
+                if pause_after && resume_rx.recv().is_err() { break; }
             }
         }
     });
-    let mut waiting = false;
     loop {
-        // read skills at every prompt, so a new SKILL.md works without a restart
-        let skills = crate::skills::discover(&repl.project.root);
-        if !waiting {
-            if want_tx.send(skills.clone()).is_err() {
-                break;
-            }
-            waiting = true;
-        }
         let rc_now = repl.rc.clone();
         let input = tokio::select! {
             // biased: a branch that returned Ready is always the one taken, so a task popped from
             // the phone's queue is never dropped
             biased;
             line = line_rx.recv() => {
-                waiting = false;
                 match line {
                     Some(Some(l)) => l,
                     _ => break,
@@ -718,16 +780,24 @@ pub async fn run(project: Project) -> Result<()> {
         if input.is_empty() {
             continue;
         }
+        let skills = crate::skills::discover(&repl.project.root);
         let (word, args) = input.split_once(char::is_whitespace).map_or((input, ""), |(w, a)| (w, a.trim()));
+        let pause_input = matches!(word, "/config" | "/undo");
         // built-in commands win over skills with the same name
         let skill = (!COMMANDS.contains(&word)).then(|| skills.iter().find(|s| word.strip_prefix('/') == Some(s.name.as_str()))).flatten();
         if let Some(s) = skill {
-            match crate::skills::task(s, args) {
-                Ok(text) => {
-                    eprintln!("{}", dim(&format!("  · skill {} ({})", s.name, s.dir.display())));
-                    repl.task(&text, false).await;
+            if s.name == "read-all" {
+                repl.project.config.read_all = true;
+                repl.keep("read_all is enabled for this session. Read commands may open any path on the project drive; writes remain project-only, and blocked secrets stay inaccessible.".into());
+                eprintln!("{}", dim("  read-all enabled for this session (same drive; secret files remain blocked)"));
+            } else {
+                match crate::skills::task(s, args) {
+                    Ok(text) => {
+                        eprintln!("{}", dim(&format!("  · skill {} ({})", s.name, s.dir.display())));
+                        repl.task(&text, false).await;
+                    }
+                    Err(e) => eprintln!("  {}", red(&e)),
                 }
-                Err(e) => eprintln!("  {}", red(&e)),
             }
         } else if input.starts_with('/') {
             if !repl.command(input).await {
@@ -736,6 +806,7 @@ pub async fn run(project: Project) -> Result<()> {
         } else {
             repl.task(input, false).await;
         }
+        if pause_input { let _ = resume_tx.send(()); }
     }
     repl.stop_quietly().await;
     Ok(())
