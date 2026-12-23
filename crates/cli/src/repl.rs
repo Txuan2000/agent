@@ -556,7 +556,24 @@ impl Repl {
             }
             "/plan" => {
                 self.project.config.plan = matches!(arg, Some("on") | Some("true"));
-                eprintln!("{}", dim(&format!("  plan {}", if self.project.config.plan { "on" } else { "off" })));
+                if matches!(arg, Some("off") | Some("false")) {
+                    self.project.config.auto_plan = false;
+                }
+                if matches!(arg, Some("auto")) {
+                    self.project.config.auto_plan = true;
+                }
+                if arg.is_some_and(|a| !matches!(a, "on" | "true" | "off" | "false" | "auto")) {
+                    eprintln!("  usage: /plan [on|off|auto]");
+                } else {
+                    let state = if self.project.config.plan {
+                        "on"
+                    } else if self.project.config.auto_plan {
+                        "auto"
+                    } else {
+                        "off"
+                    };
+                    eprintln!("{}", dim(&format!("  plan {state}")));
+                }
             }
             "/config" => {
                 if let Err(e) = crate::config(&self.project.root, arg == Some("user"), false, false) {

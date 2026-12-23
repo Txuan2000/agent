@@ -23,6 +23,12 @@ struct Args {
     /// Planning turn on
     #[arg(long)]
     plan: bool,
+    /// Never plan automatically (on by default, as in the product)
+    #[arg(long)]
+    no_auto_plan: bool,
+    /// Make each fixture copy a Git repo, so the agent must review its diff before finishing
+    #[arg(long)]
+    git: bool,
     /// Leave the repository map out of the system prompt
     #[arg(long)]
     no_repo_map: bool,
@@ -162,6 +168,14 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+fn git_init(root: &Path) -> Result<()> {
+    for args in [&["init", "-q"][..], &["add", "-A"], &["-c", "user.name=eval", "-c", "user.email=eval@example.invalid", "commit", "-qm", "base"]] {
+        let out = std::process::Command::new("git").args(["-c", "core.safecrlf=false"]).args(args).current_dir(root).output()?;
+        anyhow::ensure!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let work = std::env::temp_dir().join("agent-eval");
     // one shared Cargo target dir: fixtures are fresh copies, so without it every `cargo check` builds from scratch
@@ -245,8 +259,13 @@ async fn eval(work: PathBuf) -> Result<()> {
             if let Some(l) = &a.lessons {
                 std::fs::copy(l, agent_core::lessons::path(&root))?;
             }
+            if a.git {
+                git_init(&root)?;
+            }
             let mut project = Project::open(&root)?;
             project.config.plan = a.plan;
+            project.config.auto_plan = !a.no_auto_plan;
+            (project.config.context_limit, project.config.compact_at) = (None, None);
             project.config.repo_map = !a.no_repo_map;
             project.config.code_mode = !a.no_code_mode;
             project.config.retrieval = match a.retrieval.as_str() {

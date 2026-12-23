@@ -54,6 +54,9 @@ pub enum Event {
     Plan {
         text: String,
     },
+    Progress {
+        steps: Vec<String>,
+    },
     /// A cloud model was (or would have been) asked. `text` is its answer when the user agreed;
     /// `note` says why nothing was sent.
     Advice {
@@ -110,6 +113,36 @@ pub enum Outcome {
     Done(String),
     Failed(String),
     Cancelled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TaskProgress {
+    inspected: bool,
+    implemented: bool,
+    verified: bool,
+    git_status: bool,
+    git_diff: bool,
+}
+
+impl TaskProgress {
+    fn steps(&self, has_edits: bool, has_verify: bool, has_git_repo: bool) -> Vec<String> {
+        let row = |done: bool, label: &str| format!("[{}] {label}", if done { 'x' } else { ' ' });
+        vec![
+            row(self.inspected, "Inspect relevant files"),
+            if has_edits { row(self.implemented, "Implement requested changes") } else { "[-] Implement requested changes (no edits yet)".into() },
+            if !has_edits || !has_verify {
+                "[-] Run configured verification (not needed/configured)".into()
+            } else {
+                row(self.verified, "Run configured verification")
+            },
+            if !has_git_repo || !has_edits { "[-] Inspect Git status (not needed)".into() } else { row(self.git_status, "Inspect Git status") },
+            if !has_git_repo || !has_edits { "[-] Review Git diff (not needed)".into() } else { row(self.git_diff, "Review Git diff") },
+        ]
+    }
+
+    fn message(&self, has_edits: bool, has_verify: bool, has_git_repo: bool) -> String {
+        format!("Task progress (tracked from completed tool results):\n{}", self.steps(has_edits, has_verify, has_git_repo).join("\n"))
+    }
 }
 
 /// The model backend; [`agent_llm::Client`] in production, a scripted fake in tests.
@@ -625,8 +658,10 @@ Continue from here. Re-read a file before editing it."
         )?;
         let schema = agent_tools::schema_for(cfg.code_mode);
         let verify = self.project.verify_command();
+        let require_git_review = agent_tools::has_git_repo(&ctx);
         // first error line of every failed verification, to tell the model what it already tried
         let mut verify_history: Vec<String> = Vec::new();
+        let mut verify_edit_history: Vec<String> = Vec::new();
         // the verify command already runs unattended on done, so the model may run it to read errors
         let allow: Vec<String> = cfg.allow.iter().cloned().chain(verify.clone()).collect();
         self.emit(Event::Start { task: task.to_string(), root: ctx.root.display().to_string(), verify: verify.clone() });
@@ -648,12 +683,17 @@ Continue from here. Re-read a file before editing it."
         if want_retrieval && let Some(found) = self.retrieve(msgs, &ctx).await? {
             msgs.push(Message::user(found));
         }
-        if cfg.plan {
+        let planning_enabled = cfg.plan || (cfg.auto_plan && should_plan(task));
+        let mut progress = TaskProgress::default();
+        if planning_enabled {
             msgs.push(Message::user(prompt::PLAN_REQUEST));
             let r = self.chat(msgs, Sampling::PLAN, None, "plan").await?;
             self.emit(Event::Plan { text: r.content.clone() });
             msgs.push(Message::assistant(r.content));
-            msgs.push(Message::user(prompt::PLAN_GO));
+            msgs.push(Message::user(format!("{} Follow the task checklist supplied by the agent and choose the next incomplete step.", prompt::PLAN_GO)));
+            let steps = progress.steps(false, verify.is_some(), require_git_review);
+            self.emit(Event::Progress { steps: steps.clone() });
+            msgs.push(Message::user(progress.message(false, verify.is_some(), require_git_review)));
         }
 
         let (context_limit, compact_at) = limits(&cfg, self.llm.n_ctx().await);
@@ -712,6 +752,15 @@ Continue from here. Re-read a file before editing it."
             }
 
             if let ToolCall::Done { summary } = &call {
+                if require_git_review && !edited.is_empty() && !(progress.git_status && progress.git_diff) {
+                    let note = "Before finishing, inspect both git_status and git_diff, then call done again.";
+                    if planning_enabled {
+                        let steps = progress.steps(true, verify.is_some(), require_git_review);
+                        self.emit(Event::Progress { steps });
+                    }
+                    msgs.push(Message::user(note));
+                    continue;
+                }
                 if let (Some(cmd), false) = (&verify, edited.is_empty()) {
                     self.ui.busy(Some(&format!("Verifying: {cmd}")));
                     let out = agent_tools::execute(&ToolCall::Run { command: cmd.clone() }, &ctx, self.cancel).await;
@@ -725,6 +774,15 @@ Continue from here. Re-read a file before editing it."
                         let digest = verify_digest(&out.text, 2500);
                         let first = digest.lines().find(|l| !l.trim().is_empty() && !l.starts_with("exit code")).unwrap_or("").trim().to_string();
                         let mut note = format!("Verification `{cmd}` failed:\n{digest}\n");
+                        if !verify_edit_history.is_empty() {
+                            note.push_str(
+                                "Changes made since the previous verification attempt (review these before editing; do not repeat an ineffective change):\n",
+                            );
+                            for edit in &verify_edit_history {
+                                note.push_str(&format!("- {edit}\n"));
+                            }
+                        }
+                        verify_edit_history.clear();
                         if !verify_history.is_empty() {
                             note.push_str("Earlier attempts failed with:\n");
                             for (i, h) in verify_history.iter().enumerate() {
@@ -745,6 +803,11 @@ Continue from here. Re-read a file before editing it."
                         note.push_str("Fix the errors, then call done again.");
                         msgs.push(Message::user(note));
                         continue;
+                    }
+                    progress.verified = true;
+                    if planning_enabled {
+                        let steps = progress.steps(true, verify.is_some(), require_git_review);
+                        self.emit(Event::Progress { steps: steps.clone() });
                     }
                 }
                 self.emit(Event::Done { summary: summary.clone() });
@@ -777,11 +840,31 @@ Continue from here. Re-read a file before editing it."
             if self.cancel.is_cancelled() {
                 return Ok(Outcome::Cancelled);
             }
+            let previous_progress = progress.clone();
             for ed in &out.edited {
                 self.store.snapshot(self.session, &ed.path, ed.before.as_deref())?;
                 edited.insert(ed.path.clone());
                 edits += 1;
+                verify_edit_history.push(format!("{}\n{}", ctx.rel(&ed.path), agent_tools::truncate(&ed.diff, 800)));
                 self.emit(Event::Edited { path: ctx.rel(&ed.path), diff: ed.diff.clone(), before: ed.before.clone() });
+            }
+            if !out.is_error {
+                match &call {
+                    ToolCall::Search { .. } | ToolCall::ReadFile { .. } | ToolCall::Read { .. } => progress.inspected = true,
+                    ToolCall::Code { script } if script.contains("repo.read(") || script.contains("repo.search(") => progress.inspected = true,
+                    ToolCall::GitStatus { .. } => progress.git_status = true,
+                    ToolCall::GitDiff { .. } => progress.git_diff = true,
+                    ToolCall::Run { command } if verify.as_deref() == Some(command.as_str()) => progress.verified = true,
+                    _ => {}
+                }
+            }
+            if !out.edited.is_empty() {
+                progress = TaskProgress { inspected: progress.inspected, implemented: true, ..TaskProgress::default() };
+            }
+            let progress_changed = progress != previous_progress;
+            if planning_enabled && progress_changed {
+                let steps = progress.steps(!edited.is_empty(), verify.is_some(), require_git_review);
+                self.emit(Event::Progress { steps });
             }
             self.emit(Event::ToolResult { tool: call.name(), text: out.text.clone(), is_error: out.is_error });
             let mut text = format!("Result of {}:\n{}", call.name(), out.text);
@@ -791,25 +874,66 @@ Continue from here. Re-read a file before editing it."
                     text.push_str(&format!("\n{}\n{a}", prompt::ADVICE_HEADER));
                 }
             }
+            if planning_enabled && progress_changed {
+                text.push_str(&format!("\n\n{}", progress.message(!edited.is_empty(), verify.is_some(), require_git_review)));
+            }
             msgs.push(Message::user(text));
         }
         Ok(self.fail(format!("turn limit reached ({} turns)", cfg.max_turns)))
     }
 }
 
+fn should_plan(task: &str) -> bool {
+    let s = task.to_lowercase();
+    let cues = [
+        "multiple crates",
+        "all crates",
+        "across crates",
+        "across the workspace",
+        "refactor",
+        "migration",
+        "end-to-end",
+        "several files",
+        "multiple files",
+        "implement and",
+        "then update",
+        "and update",
+        "and add",
+        "full support",
+        "nhiều crate",
+        "các crate",
+        "toàn bộ workspace",
+        "nhiều file",
+        "các file",
+        "nhiều bước",
+        "nhiều phần",
+        "phức tạp",
+        "các mục",
+        "xử lý nốt",
+        "hoàn thiện",
+        "sau đó",
+        "rồi cập nhật",
+    ];
+    if cues.iter().any(|cue| s.contains(cue)) {
+        return true;
+    }
+    let clauses = s.matches(" and ").count() + s.matches("; ").count() + s.matches(" then ").count() + s.matches(" và ").count();
+    let crate_mentions = s.matches("crate").count() + s.matches("workspace").count();
+    clauses >= 2 || crate_mentions >= 2
+}
+
 /// The part of a failed verification worth a small model's context: error/failure blocks of
 /// compilers and test runners (cargo, tsc, pytest, go, jest), not warnings or progress lines.
-/// Short output is kept whole.
+/// Short output is kept whole when it has no recognizable error block.
 pub fn verify_digest(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_string();
-    }
     let lines: Vec<&str> = text.lines().collect();
     let is_start = |l: &str| {
         let t = l.trim_start().to_lowercase();
-        (t.starts_with("error") && !t.starts_with("error: could not compile") && !t.starts_with("error: test failed"))
+        ((t.starts_with("error[e") || t.starts_with("error:")) && !t.starts_with("error: could not compile") && !t.starts_with("error: test failed"))
             || t.starts_with("---- ")
             || t.starts_with("failed ")
+            || t.starts_with("failures:")
+            || t.starts_with("test result: failed")
             || t.starts_with("fail ")
             || t.contains("panicked at")
             || t.starts_with("traceback")
@@ -841,7 +965,13 @@ pub fn verify_digest(text: &str, cap: usize) -> String {
         }
         out.push_str(&block);
     }
-    if out.is_empty() { agent_tools::truncate(text, cap) } else { out }
+    if out.is_empty() {
+        if text.len() <= cap { text.to_string() } else { agent_tools::truncate(text, cap) }
+    } else if out.len() > cap {
+        agent_tools::truncate(&out, cap)
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -908,6 +1038,31 @@ mod tests {
         assert!(d.contains("error[E0308]") && d.contains("src/b.rs:3:9"), "{d}");
         assert!(!d.contains("Compiling") && !d.contains("unused variable") && !d.contains("could not compile"), "{d}");
         assert_eq!(verify_digest("short", 2500), "short");
+        assert_eq!(verify_digest("noise\nerror[E0425]: missing name\n  --> src/a.rs:1:1\n", 2500), "error[E0425]: missing name\n  --> src/a.rs:1:1\n");
+    }
+
+    #[test]
+    fn auto_plan_selects_complex_requests() {
+        assert!(should_plan("Update the config across multiple crates and add tests"));
+        assert!(should_plan("Refactor the parser; then update callers"));
+        assert!(should_plan("Sửa nhiều crate và cập nhật cấu hình"));
+        assert!(should_plan("Làm hoàn thiện task tracker cho tôi"));
+        assert!(!should_plan("Fix the typo in README"));
+    }
+
+    #[test]
+    fn task_progress_updates_only_when_tool_work_succeeds() {
+        let mut p = TaskProgress::default();
+        assert!(p.steps(false, true, true)[0].starts_with("[ ]"));
+        p.inspected = true;
+        p.implemented = true;
+        p.git_status = true;
+        assert!(p.steps(true, true, true)[0].starts_with("[x]"));
+        assert!(p.steps(true, true, true)[1].starts_with("[x]"));
+        assert!(p.steps(true, true, true)[3].starts_with("[x]"));
+        assert!(p.steps(true, true, true)[4].starts_with("[ ]"));
+        p.git_diff = true;
+        assert!(p.steps(true, true, true)[4].starts_with("[x]"));
     }
 
     /// Replays canned tool calls; records the messages it was sent.
@@ -989,6 +1144,34 @@ mod tests {
         assert!(seen.windows(2).all(|w| w[1].starts_with(&w[0])));
         // the created file is recorded so undo can delete it
         assert_eq!(store.snapshots(session).unwrap(), vec![(p.root.join("a.txt"), None)]);
+    }
+
+    #[tokio::test]
+    async fn an_edit_after_the_git_review_needs_a_new_review() {
+        let (p, store) = setup(None);
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&p.root).status().unwrap().success());
+        const STATUS: &str = r#"{"tool":"git_status","args":{}}"#;
+        const DIFF: &str = r#"{"tool":"git_diff","args":{"path":null}}"#;
+        const DONE: &str = r#"{"tool":"done","args":{"summary":"ok"}}"#;
+        let llm = Fake {
+            replies: RefCell::new(vec![
+                r#"{"tool":"edit","args":{"path":"a.txt","search":"","replace":"one\n"}}"#,
+                STATUS,
+                DIFF,
+                r#"{"tool":"edit","args":{"path":"a.txt","search":"one","replace":"two"}}"#,
+                DONE,
+                STATUS,
+                DIFF,
+                DONE,
+            ]),
+            seen: RefCell::new(vec![]),
+        };
+        let mut ui = Rec { events: vec![], approve: false, busy: vec![], asked: vec![], reply: None };
+        let (_, out) = run(&llm, &p, &store, &mut ui, "t", &CancellationToken::new()).await.unwrap();
+        assert_eq!(out, Outcome::Done("ok".into()));
+        let seen = llm.seen.borrow();
+        assert_eq!(seen.len(), 8);
+        assert!(seen[5].last().unwrap().content.starts_with("Before finishing, inspect both git_status and git_diff"));
     }
 
     #[tokio::test]

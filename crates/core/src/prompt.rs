@@ -19,6 +19,8 @@ Tools:
 - edit {{path, search, replace}}: replace `search` with `replace`. `search` must be copied exactly from the file (without line numbers), a few lines, unique. Empty `search` creates a new file.
 - run {{command}}: run a command that may change files or system state in the project root. User approval is required unless allowed by config.
 - done {{summary}}: finish and summarize what you changed. Edits are verified automatically.{code}
+- git_status {{}}: inspect changed and untracked paths (read-only).
+- git_diff {{path?}}: inspect tracked changes (read-only); omit path to review all changes.
 
 Rules:
 - Search, then read, then edit. Never edit text you have not read.
@@ -27,6 +29,7 @@ Rules:
 - When a tool fails, read the error and change your approach; never repeat the same call.
 - Never touch secrets (.env, keys) and stay inside the project.
 - Before done, search for the old name or text you replaced to make sure no place was missed.
+- Before done after editing, inspect git_status and git_diff and fix any unintended changes.
 - Call done as soon as the task is complete."#,
         root = root.display()
     )

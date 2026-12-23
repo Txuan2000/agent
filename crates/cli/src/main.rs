@@ -311,7 +311,8 @@ const REPO_TEMPLATE: &str = r#"# Agent settings for this repo. They override the
 
 # verify = "npx tsc --noEmit"   # must pass before the agent may finish; default: detected; "" disables
 # allow = ["git status", "git diff", "git log", "pwd"]   # commands run without asking; use read for cat/ls/rg
-# plan = false                  # planning turn first (did not help in eval)
+# plan = false                  # force planning on every task
+# auto_plan = true              # plan automatically for complex, multi-step tasks
 # repo_map = true               # file/definition map in the prompt
 # code_mode = true              # `code` tool: several reads/edits per turn (default on)
 # max_turns = 25

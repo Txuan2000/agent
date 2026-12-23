@@ -3,10 +3,15 @@
 
 mod code;
 mod edit;
+mod git;
 mod map;
 mod read;
 mod run;
 mod search;
+
+pub fn has_git_repo(ctx: &Ctx) -> bool {
+    git::available(ctx)
+}
 
 pub use edit::unified;
 pub use map::repo_map;
@@ -43,6 +48,10 @@ pub enum ToolCall {
     Read { command: String },
     /// Code mode: a block of `repo.read/search` and `edit.*` calls run in one turn.
     Code { script: String },
+    /// Inspect project working tree without changing it.
+    GitStatus {},
+    /// Inspect tracked changes without changing them.
+    GitDiff { path: Option<String> },
     /// Finish the task.
     Done { summary: String },
 }
@@ -56,6 +65,8 @@ impl ToolCall {
             Self::Run { .. } => "run",
             Self::Read { .. } => "read",
             Self::Code { .. } => "code",
+            Self::GitStatus { .. } => "git_status",
+            Self::GitDiff { .. } => "git_diff",
             Self::Done { .. } => "done",
         }
     }
@@ -250,6 +261,8 @@ pub async fn execute(call: &ToolCall, ctx: &Ctx, cancel: &CancellationToken) -> 
         ToolCall::Read { command } => read::run(ctx, command, cancel).await,
         ToolCall::Done { summary } => Ok(ToolOutput::ok(summary.clone())),
         ToolCall::Code { script } => Ok(code::run(ctx, script)),
+        ToolCall::GitStatus { .. } => git::status(ctx).map(ToolOutput::ok),
+        ToolCall::GitDiff { path } => git::diff(ctx, path.as_deref()).map(ToolOutput::ok),
     };
     r.unwrap_or_else(|e| ToolOutput::err(format!("{e:#}")))
 }

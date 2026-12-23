@@ -26,6 +26,7 @@ pub struct Config {
     pub verify: Option<String>,
     /// Run a planning turn (thinking on) before acting.
     pub plan: bool,
+    pub auto_plan: bool,
     /// Commands the `run` tool may execute without asking (exact, or followed by arguments).
     pub allow: Vec<String>,
     /// Additional directories the agent may read and search. Writes remain confined to the project.
@@ -81,10 +82,10 @@ pub enum Provider {
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Retrieval {
-    #[default]
     Off,
     On,
     /// Only when the repo map had to leave files out, i.e. the model cannot see every file.
+    #[default]
     Auto,
 }
 
@@ -308,6 +309,7 @@ impl Default for Config {
             api_key_literal: None,
             verify: None,
             plan: false,
+            auto_plan: true,
             allow: ["git status", "git diff", "git log", "pwd"].map(String::from).to_vec(),
             read_only_dirs: Vec::new(),
             read_all: false,
@@ -322,7 +324,7 @@ impl Default for Config {
             code_mode: true,
             accept_all: false,
             // ripgrep eval: "on" found more files (not-found 7/10 -> 3/11) but passed less (10/20 -> 9/20), ~2x slower
-            retrieval: Retrieval::Off,
+            retrieval: Retrieval::Auto,
             serve: Serve::default(),
             cloud: false,
             cloud_mask: vec![],

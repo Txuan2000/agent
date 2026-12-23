@@ -72,13 +72,26 @@ pub fn rank(conn: &Connection, ctx: &Ctx, words: &[String], limit: usize) -> Res
     if words.is_empty() {
         return Ok(vec![]);
     }
-    let query = words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(" OR ");
-    let mut st = conn.prepare("select path, body from docs where docs match ?1 order by bm25(docs, 4.0, 1.0) limit ?2")?;
-    let rows = st.query_map(params![query, limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (path_words, body) = row?;
+    let phrase = |joiner: &str| words.iter().map(|w| format!("\"{w}\"")).collect::<Vec<_>>().join(joiner);
+    let mut candidates = Vec::new();
+    for query in [phrase(" AND "), phrase(" OR ")] {
+        let mut st = conn.prepare("select path, body from docs where docs match ?1 order by bm25(docs, 8.0, 1.0) limit ?2")?;
+        let rows = st.query_map(params![query, (limit * 6).max(limit) as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            candidates.push(row?);
+        }
+        if candidates.len() >= limit * 6 {
+            break;
+        }
+    }
+    let mut scored = Vec::new();
+    for (path_words, body) in candidates {
         let path = path_words.rsplit(' ').next().unwrap_or(&path_words).to_string();
+        if scored.iter().any(|(p, _, _): &(String, usize, Vec<String>)| p == &path) {
+            continue;
+        }
+        let path_lower = path.to_lowercase().replace(['_', '.', '-', '/'], " ");
+        let path_hits = words.iter().filter(|w| path_lower.contains(w.as_str())).count();
         let mut lines: Vec<(usize, usize, &str)> = body
             .lines()
             .enumerate()
@@ -87,10 +100,12 @@ pub fn rank(conn: &Connection, ctx: &Ctx, words: &[String], limit: usize) -> Res
             .collect();
         lines.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let best = lines.iter().take(1).map(|(_, i, l)| format!("{}: {}", i + 1, l.trim().chars().take(120).collect::<String>())).collect();
-        let _ = ctx; // paths are already relative to the project root
-        out.push((path, best));
+        let body_hits = lines.first().map_or(0, |line| line.0);
+        scored.push((path, path_hits * 3 + body_hits, best));
     }
-    Ok(out)
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    let _ = ctx;
+    Ok(scored.into_iter().take(limit).map(|(path, _, lines)| (path, lines)).collect())
 }
 
 /// Text appended to the conversation for the model.
@@ -123,6 +138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("src")).unwrap();
         std::fs::write(d.join("src/line_buffer.rs"), "pub const DEFAULT_BUFFER_CAPACITY: usize = 64 * 1024;\n").unwrap();
+        std::fs::write(d.join("src/buffer_helper.rs"), "// buffer support\nfn helper() {}\n").unwrap();
         std::fs::write(d.join("src/main.rs"), "fn main() { println!(\"no files were searched\"); }\n").unwrap();
         std::fs::write(d.join("src/other.rs"), "fn unrelated() {}\n").unwrap();
         std::fs::write(d.join(".env"), "BUFFER=secret\n").unwrap();

@@ -21,7 +21,7 @@ agent                      # in a project folder
 ```
 
 Like Claude Code: type a task, follow up in the same conversation (prompt cache is reused), and use
-`/serve` `/stop` `/status` `/config [user]` `/undo` `/plan on|off` `/clear` `/help` `/exit`. If the model server is
+`/serve` `/stop` `/status` `/config [user]` `/undo` `/plan on|off|auto` `/clear` `/help` `/exit`. If the model server is
 not running you are asked to start it; a server started here stops when you exit. Ctrl+C cancels the
 running task only. End a line with `\` to continue on the next line. ↑/↓ recall earlier prompts (saved in
 `%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; in Git Bash the console reruns itself under the
@@ -164,12 +164,13 @@ Repo settings (`.agent/config.toml`, all optional, unknown keys rejected; they o
 verify = "npx tsc --noEmit -p src/tsconfig.app.json"  # default: detected; "" disables
 allow = ["git status", "git diff", "ls", "npm run lint"]
 plan = false
+auto_plan = true
 max_turns = 25
 run_timeout_secs = 120
 context_limit = 12000    # default: server n_ctx - 4036 (room for a reply and a tool result)
 compact_at = 9000        # default: 3/4 of context_limit; summarises, keeping the last tool result
 repo_map = true          # files + top-level definitions in the prompt (2/6 -> 4/6 on real-repo tasks)
-retrieval = false        # model names English keywords, FTS5 ranks files; finds more but passed less on ripgrep
+retrieval = "auto"      # FTS5 keyword retrieval runs when the repo map is truncated; use "off" or "on" to override
 server = "http://127.0.0.1:8080"
 ```
 

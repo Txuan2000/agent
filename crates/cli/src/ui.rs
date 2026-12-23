@@ -165,6 +165,8 @@ pub fn call_label(call: &ToolCall) -> String {
         ToolCall::Read { command } => command.clone(),
         ToolCall::Done { .. } => String::new(),
         ToolCall::Code { script } => format!("{} calls", script.lines().filter(|l| l.contains("repo.") || l.contains("edit.")).count()),
+        ToolCall::GitStatus { .. } => String::new(),
+        ToolCall::GitDiff { path } => path.clone().unwrap_or_default(),
     };
     let arg: String = arg.chars().take(120).collect();
     format!("{}({arg})", call.name())
@@ -326,6 +328,9 @@ impl Ui for Term {
                 eprintln!("{}", dim(&format!("  ✻ Compacted the conversation (~{tokens_before} tokens) into a summary to free the context")))
             }
             Event::Plan { text } => eprint!("{}\n{}", bold("● Plan"), result_block(text, 20, dim)),
+            Event::Progress { steps } => {
+                eprintln!("{}\n{}", bold("  Task progress"), dim(&steps.iter().map(|s| format!("    {s}")).collect::<Vec<_>>().join("\n")))
+            }
             Event::ToolCall { call: ToolCall::Done { .. } } => {}
             Event::ToolCall { call } => eprintln!("{} {}", cyan("●"), bold(&call_label(call))),
             Event::Denied { .. } => eprint!("{}", result_block("denied", 1, yellow)),
