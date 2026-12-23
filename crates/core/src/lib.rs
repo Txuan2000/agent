@@ -1299,7 +1299,7 @@ mod tests {
         let seen = llm.seen.borrow();
         assert!(!seen[2].last().unwrap().content.contains("already made"));
         assert!(seen[3].last().unwrap().content.contains("Not run: you already made this exact call"));
-        assert!(seen[6].last().unwrap().content.contains("do not repeat this call again"));
+        assert!(seen[7].last().unwrap().content.contains("do not repeat this call again"));
         assert_eq!(seen.len(), 9);
     }
 

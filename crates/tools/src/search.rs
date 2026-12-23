@@ -187,7 +187,7 @@ mod tests {
 
         assert!(search(&c, "(", None, false).is_err());
         assert_eq!(search(&c, "fn add", Some("true"), false).unwrap(), "src/a.rs:1: fn add() {}");
-        assert!(search(&c, "add", Some("*.go"), false).unwrap().starts_with("glob \"*.go\" matches no project file"));
+        assert!(search(&c, "add", Some("*.go"), false).unwrap().starts_with("glob \"*.go\" matches no readable file"));
     }
 
     #[test]

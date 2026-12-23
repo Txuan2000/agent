@@ -126,6 +126,16 @@ pub struct Ctx {
     deny: GlobSet,
 }
 
+fn canonical(p: &Path) -> std::io::Result<PathBuf> {
+    let p = std::fs::canonicalize(p)?;
+    let Some(s) = p.to_str() else { return Ok(p) };
+    Ok(match (s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+        (Some(share), _) => PathBuf::from(format!(r"\\{share}")),
+        (_, Some(rest)) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => p,
+    })
+}
+
 impl Ctx {
     pub fn new(root: &Path, bash: PathBuf, run_timeout: Duration, max_output: usize) -> Result<Self> {
         Self::new_with_read_roots(root, &[], false, bash, run_timeout, max_output)
@@ -143,11 +153,11 @@ impl Ctx {
         for p in DENY {
             b.add(GlobBuilder::new(p).case_insensitive(true).build()?);
         }
-        let root = std::fs::canonicalize(root).context("cannot resolve project root")?;
+        let root = canonical(root).context("cannot resolve project root")?;
         let mut read_roots = vec![root.clone()];
         for path in extra_read_roots {
             let path = if path.is_absolute() { path.clone() } else { root.join(path) };
-            let path = std::fs::canonicalize(&path).with_context(|| format!("cannot resolve read_only_dirs entry {}", path.display()))?;
+            let path = canonical(&path).with_context(|| format!("cannot resolve read_only_dirs entry {}", path.display()))?;
             anyhow::ensure!(path.is_dir(), "read_only_dirs entry {} is not a directory", path.display());
             if !read_roots.contains(&path) {
                 read_roots.push(path);
@@ -172,7 +182,6 @@ impl Ctx {
         let p = Path::new(rel);
         let joined = if p.is_absolute() { p.to_path_buf() } else { self.root.join(p) };
         let mut out = PathBuf::new();
-        // Normalize lexical traversal first, then canonicalize below to reject symlinks escaping the project.
         for c in joined.components() {
             match c {
                 Component::ParentDir => {
@@ -184,12 +193,9 @@ impl Ctx {
                 c => out.push(c),
             }
         }
-        let checked = if out.exists() {
-            std::fs::canonicalize(&out).with_context(|| format!("cannot resolve {rel}"))?
-        } else {
-            let parent = out.parent().context("path has no parent")?;
-            std::fs::canonicalize(parent).with_context(|| format!("cannot resolve parent of {rel}"))?.join(out.file_name().context("path has no filename")?)
-        };
+        let existing = out.ancestors().find(|a| a.symlink_metadata().is_ok()).with_context(|| format!("cannot resolve {rel}"))?;
+        let mut checked = canonical(existing).with_context(|| format!("cannot resolve {rel}"))?;
+        checked.extend(out.strip_prefix(existing)?.components());
         let Ok(inside) = checked.strip_prefix(&self.root) else { bail!("path {rel} is outside the project") };
         if self.is_denied(inside) {
             bail!("access to {rel} is blocked (secrets or VCS internals)");
@@ -204,7 +210,7 @@ impl Ctx {
         }
         let requested = Path::new(path);
         anyhow::ensure!(requested.is_absolute(), "path {path} is outside the project; use an absolute path under a configured read_only_dirs entry");
-        let canonical = std::fs::canonicalize(requested).with_context(|| format!("cannot resolve {path}"))?;
+        let canonical = canonical(requested).with_context(|| format!("cannot resolve {path}"))?;
         for root in self.read_roots.iter().skip(1) {
             if let Ok(rel) = canonical.strip_prefix(root) {
                 anyhow::ensure!(!self.is_denied(rel), "access to {path} is blocked (secrets or VCS internals)");
@@ -343,6 +349,9 @@ mod tests {
         assert!(c.resolve("certs/server.pem").is_err());
         assert!(c.resolve(".git/config").is_err());
         assert!(c.resolve(".env.example").is_ok());
+        assert_eq!(c.resolve("x/y/z.rs").unwrap(), c.root.join("x/y/z.rs"));
+        assert!(!c.root.to_string_lossy().starts_with(r"\\?\"), "{}", c.root.display());
+        assert!(c.resolve("x/y/.env").is_err());
     }
 
     #[test]
