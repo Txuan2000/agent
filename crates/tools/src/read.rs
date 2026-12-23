@@ -10,8 +10,7 @@ pub async fn run(ctx: &Ctx, command: &str, cancel: &CancellationToken) -> Result
 pub fn read_alias(command: &str) -> Option<crate::ToolCall> {
     let words = words(command).ok()?;
     let program = words.first()?.as_str();
-    matches!(program, "cat" | "ls" | "rg" | "ripgrep" | "grep" | "head" | "tail" | "wc")
-        .then(|| crate::ToolCall::Read { command: command.to_string() })
+    matches!(program, "cat" | "ls" | "rg" | "ripgrep" | "grep" | "head" | "tail" | "wc").then(|| crate::ToolCall::Read { command: command.to_string() })
 }
 
 fn prepare(ctx: &Ctx, command: &str) -> Result<String> {
@@ -20,14 +19,20 @@ fn prepare(ctx: &Ctx, command: &str) -> Result<String> {
     if !matches!(program.as_str(), "cat" | "ls" | "rg" | "ripgrep" | "grep" | "head" | "tail" | "wc") {
         bail!("read accepts cat, ls, rg, grep, head, tail, or wc; use run for other commands");
     }
-    if args.iter().any(|a| matches!(a.as_str(), "-" | "--pre" | "--pre-glob" | "--config" | "--ignore-file" | "--exclude-from" | "--include-from" | "--files-from" | "--files0-from")
-        || ["--pre=", "--pre-glob=", "--config=", "--ignore-file=", "--exclude-from=", "--include-from=", "--files-from=", "--files0-from="]
-            .iter().any(|prefix| a.starts_with(prefix)))
-    {
+    if args.iter().any(|a| {
+        matches!(
+            a.as_str(),
+            "-" | "--pre" | "--pre-glob" | "--config" | "--ignore-file" | "--exclude-from" | "--include-from" | "--files-from" | "--files0-from"
+        ) || ["--pre=", "--pre-glob=", "--config=", "--ignore-file=", "--exclude-from=", "--include-from=", "--files-from=", "--files0-from="]
+            .iter()
+            .any(|prefix| a.starts_with(prefix))
+    }) {
         bail!("stdin and options that load commands or files are not allowed in read commands");
     }
-    if args.iter().any(|a| matches!(a.as_str(), "-R" | "--dereference-recursive" | "--follow" | "-L" | "--dereference")
-        || (a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| matches!(c, 'R' | 'L')))) {
+    if args.iter().any(|a| {
+        matches!(a.as_str(), "-R" | "--dereference-recursive" | "--follow" | "-L" | "--dereference")
+            || (a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| matches!(c, 'R' | 'L')))
+    }) {
         bail!("following symlinks is not allowed in read commands");
     }
 
@@ -51,7 +56,8 @@ fn prepare(ctx: &Ctx, command: &str) -> Result<String> {
         out.extend(ctx.read_roots().iter().map(|p| p.to_string_lossy().into_owned()));
     }
     if matches!(program.as_str(), "rg" | "ripgrep") {
-        for glob in ["!**/.env", "!**/.env.*", "!**/*.pem", "!**/*.key", "!**/*.p12", "!**/*.pfx", "!**/id_rsa*", "!**/id_ed25519*", "!**/.git", "!**/.git/**"] {
+        for glob in ["!**/.env", "!**/.env.*", "!**/*.pem", "!**/*.key", "!**/*.p12", "!**/*.pfx", "!**/id_rsa*", "!**/id_ed25519*", "!**/.git", "!**/.git/**"]
+        {
             out.push("--glob".into());
             out.push(glob.into());
         }
@@ -81,23 +87,53 @@ fn path_positions(program: &str, args: &[String]) -> Result<Vec<usize>> {
         }
         if !end_options && arg.starts_with('-') {
             let (name, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(n, _)| (n, true));
-            let takes_value = matches!(name,
-                "-e" | "--regexp" | "-g" | "--glob" | "-t" | "--type" | "-T" | "--type-not" |
-                "-A" | "-B" | "-C" | "-m" | "--max-count" | "--max-depth" | "--max-filesize" |
-                "--context" | "--after-context" | "--before-context" | "--color" | "--sort" | "--threads" |
-                "--encoding" | "--engine" | "--type-add" | "--type-clear" | "--path-separator" |
-                "--max-columns" | "--field-match-separator");
-            if matches!(name, "-e" | "--regexp") { explicit_pattern = true; }
+            let takes_value = matches!(
+                name,
+                "-e" | "--regexp"
+                    | "-g"
+                    | "--glob"
+                    | "-t"
+                    | "--type"
+                    | "-T"
+                    | "--type-not"
+                    | "-A"
+                    | "-B"
+                    | "-C"
+                    | "-m"
+                    | "--max-count"
+                    | "--max-depth"
+                    | "--max-filesize"
+                    | "--context"
+                    | "--after-context"
+                    | "--before-context"
+                    | "--color"
+                    | "--sort"
+                    | "--threads"
+                    | "--encoding"
+                    | "--engine"
+                    | "--type-add"
+                    | "--type-clear"
+                    | "--path-separator"
+                    | "--max-columns"
+                    | "--field-match-separator"
+            );
+            if matches!(name, "-e" | "--regexp") {
+                explicit_pattern = true;
+            }
             if matches!(name, "-f" | "--file" | "--files-from") {
                 bail!("pattern files are not supported in read commands; use a literal pattern");
             }
             if takes_value && !inline {
-                if i + 1 >= args.len() { bail!("missing value after {arg}"); }
+                if i + 1 >= args.len() {
+                    bail!("missing value after {arg}");
+                }
                 i += 2;
                 continue;
             }
             if matches!(program, "head" | "tail") && matches!(name, "-n" | "-c") && !inline {
-                if i + 1 >= args.len() { bail!("missing value after {arg}"); }
+                if i + 1 >= args.len() {
+                    bail!("missing value after {arg}");
+                }
                 i += 2;
                 continue;
             }
@@ -139,19 +175,37 @@ fn words(s: &str) -> Result<Vec<String>> {
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
         match (quote, c) {
-            (None, '\'' | '"') => { quote = Some(c); any = true; }
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                any = true;
+            }
             (Some(q), c) if c == q => quote = None,
-            (Some('"') | None, '\\') => { cur.push(chars.next().ok_or_else(|| anyhow::anyhow!("trailing escape"))?); any = true; }
+            (Some('"') | None, '\\') => {
+                cur.push(chars.next().ok_or_else(|| anyhow::anyhow!("trailing escape"))?);
+                any = true;
+            }
             (None, c) if c.is_whitespace() => {
-                if any { out.push(std::mem::take(&mut cur)); any = false; }
+                if any {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
             }
             (None, c) if matches!(c, ';' | '&' | '|' | '<' | '>' | '`') => bail!("shell operators are not allowed in read; issue one read command at a time"),
-            (_, c) => { cur.push(c); any = true; }
+            (_, c) => {
+                cur.push(c);
+                any = true;
+            }
         }
     }
-    if quote.is_some() { bail!("unbalanced quotes in read command"); }
-    if any { out.push(cur); }
+    if quote.is_some() {
+        bail!("unbalanced quotes in read command");
+    }
+    if any {
+        out.push(cur);
+    }
     Ok(out)
 }
 
-fn quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}

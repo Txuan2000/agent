@@ -8,8 +8,8 @@ use agent_llm::Client;
 use agent_project::Project;
 use anyhow::Result;
 use std::io::{BufRead, Write};
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 const HELP: &str = "\
@@ -39,7 +39,26 @@ const HELP: &str = "\
   ↑/↓ history, Ctrl+R search, ←/→ Home End to edit (in a console; Git Bash runs the agent via winpty).";
 
 /// Built-in commands, for completion (skills are added at each prompt).
-const COMMANDS: &[&str] = &["/accept-all", "/ask", "/bash", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/review", "/serve", "/skills", "/status", "/stop", "/undo"];
+const COMMANDS: &[&str] = &[
+    "/accept-all",
+    "/ask",
+    "/bash",
+    "/clear",
+    "/config",
+    "/exit",
+    "/help",
+    "/lessons",
+    "/model",
+    "/plan",
+    "/quit",
+    "/rc",
+    "/review",
+    "/serve",
+    "/skills",
+    "/status",
+    "/stop",
+    "/undo",
+];
 
 /// Slash-command completion (Tab) and an inline grey suggestion of the first match (→ accepts it).
 struct Hints {
@@ -466,7 +485,11 @@ impl Repl {
     /// Run the project's verify command and show the result.
     async fn verify(&mut self) {
         let Some(cmd) = self.project.verify_command() else { return eprintln!("{}", dim("  no verify command configured: check the change yourself")) };
-        let Ok(ctx) = agent_tools::Ctx::new(&self.project.root, self.project.bash(), std::time::Duration::from_secs(self.project.config.run_timeout_secs), 4000) else { return };
+        let Ok(ctx) =
+            agent_tools::Ctx::new(&self.project.root, self.project.bash(), std::time::Duration::from_secs(self.project.config.run_timeout_secs), 4000)
+        else {
+            return;
+        };
         let out = agent_tools::execute(&agent_core::ToolCall::Run { command: cmd.clone() }, &ctx, &CancellationToken::new()).await;
         if out.is_error {
             eprint!("{} verify `{cmd}`\n{}", red("✗"), ui::result_block(&out.text, 12, red));
@@ -480,7 +503,8 @@ impl Repl {
             Ok(mut p) => {
                 let old = &self.project.config;
                 p.config.read_all |= old.read_all;
-                let changed_server = (&p.config.server, &p.config.model, &p.config.api_key_env, p.config.provider) != (&old.server, &old.model, &old.api_key_env, old.provider);
+                let changed_server =
+                    (&p.config.server, &p.config.model, &p.config.api_key_env, p.config.provider) != (&old.server, &old.model, &old.api_key_env, old.provider);
                 if p.config.accept_all != old.accept_all {
                     self.term.yes = p.config.accept_all;
                 }
@@ -551,7 +575,14 @@ impl Repl {
                 for l in &all {
                     eprintln!("  - {l}");
                 }
-                eprintln!("{}", dim(&format!("  {} (edit freely; each request gets up to {} that share words with it)", agent_core::lessons::path(&self.project.root).display(), agent_core::lessons::MAX_PER_TASK)));
+                eprintln!(
+                    "{}",
+                    dim(&format!(
+                        "  {} (edit freely; each request gets up to {} that share words with it)",
+                        agent_core::lessons::path(&self.project.root).display(),
+                        agent_core::lessons::MAX_PER_TASK
+                    ))
+                );
             }
             "/skills" => {
                 let skills = crate::skills::discover(&self.project.root);
@@ -720,7 +751,9 @@ pub async fn run(project: Project) -> Result<()> {
                 break;
             };
             if approval_mode.load(std::sync::atomic::Ordering::SeqCst) {
-                if approval_tx.send(line).is_err() { break; }
+                if approval_tx.send(line).is_err() {
+                    break;
+                }
             } else {
                 let task_running = running_input.load(Ordering::SeqCst);
                 let pause_after = !task_running && line.split_whitespace().next() == Some("/config");
@@ -731,9 +764,13 @@ pub async fn run(project: Project) -> Result<()> {
                     }
                     eprintln!("{}", dim("  prompt queued for after the current task"));
                 }
-                if line_tx.send(Some(line)).is_err() { break; }
+                if line_tx.send(Some(line)).is_err() {
+                    break;
+                }
                 // These commands use stdin themselves or open an editor, so let them own the console.
-                if pause_after && resume_rx.recv().is_err() { break; }
+                if pause_after && resume_rx.recv().is_err() {
+                    break;
+                }
             }
         }
     });
@@ -806,7 +843,9 @@ pub async fn run(project: Project) -> Result<()> {
         } else {
             repl.task(input, false).await;
         }
-        if pause_input { let _ = resume_tx.send(()); }
+        if pause_input {
+            let _ = resume_tx.send(());
+        }
     }
     repl.stop_quietly().await;
     Ok(())

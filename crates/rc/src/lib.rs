@@ -271,7 +271,14 @@ async fn session(ws_url: String, mut first: Option<WsStream>, token: String, stu
 }
 
 /// Serves one relay connection; `Some(token)` when a phone paired and the session moves to it.
-async fn run_connection(ws: WsStream, room: &str, cipher: &Aes256Gcm, stun: &[String], shared: &Arc<Shared>, out_rx: &mut mpsc::UnboundedReceiver<Out>) -> Option<String> {
+async fn run_connection(
+    ws: WsStream,
+    room: &str,
+    cipher: &Aes256Gcm,
+    stun: &[String],
+    shared: &Arc<Shared>,
+    out_rx: &mut mpsc::UnboundedReceiver<Out>,
+) -> Option<String> {
     let (mut sink, mut stream) = ws.split();
     if sink.send(Ws::Text(json!({ "t": "join", "room": room, "role": "agent" }).to_string().into())).await.is_err() {
         return None;
@@ -458,14 +465,16 @@ async fn answer(offer: RTCSessionDescription, stun: &[String], id: String, tx: m
     let (gathered_tx, mut gathered_rx) = mpsc::unbounded_channel();
     let handler = Arc::new(Handler { id: id.clone(), tx: tx.clone(), gathered: gathered_tx });
     let config = RTCConfigurationBuilder::new().with_ice_servers(vec![RTCIceServer { urls: stun.to_vec(), ..Default::default() }]).build();
-    let pc: Arc<dyn PeerConnection> = Arc::new(PeerConnectionBuilder::new()
-        .with_configuration(config)
-        .with_media_engine(MediaEngine::default())
-        .with_handler(handler)
-        .with_udp_addrs(vec!["0.0.0.0:0"])
-        .build()
-        .await
-        .context("create peer connection")?);
+    let pc: Arc<dyn PeerConnection> = Arc::new(
+        PeerConnectionBuilder::new()
+            .with_configuration(config)
+            .with_media_engine(MediaEngine::default())
+            .with_handler(handler)
+            .with_udp_addrs(vec!["0.0.0.0:0"])
+            .build()
+            .await
+            .context("create peer connection")?,
+    );
     pc.set_remote_description(offer).await.context("set offer")?;
     let local = pc.create_answer(None).await.context("create answer")?;
     pc.set_local_description(local).await.context("set answer")?;
@@ -610,7 +619,8 @@ mod tests {
         let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
         phone.send(join(&rc.token)).await.unwrap();
         let qr_cipher = cipher_for(&rc.token);
-        let qr_send = |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&qr_cipher, &v.to_string()) } }).to_string().into());
+        let qr_send =
+            |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&qr_cipher, &v.to_string()) } }).to_string().into());
         async fn recv_app(phone: &mut WsStream, cipher: &Aes256Gcm) -> Value {
             loop {
                 let m = tokio::time::timeout(Duration::from_secs(10), phone.next()).await.expect("in time").unwrap().unwrap();
@@ -646,7 +656,8 @@ mod tests {
         let (mut phone, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws")).await.unwrap();
         phone.send(join(&session)).await.unwrap();
         let cipher = cipher_for(&session);
-        let send = |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&cipher, &v.to_string()) } }).to_string().into());
+        let send =
+            |v: Value| Ws::Text(json!({ "t": "send", "to": "agent", "data": { "kind": "enc", "v": encrypt(&cipher, &v.to_string()) } }).to_string().into());
         tokio::time::sleep(Duration::from_millis(300)).await;
         phone.send(send(json!({ "type": "hello" }))).await.unwrap();
         assert_eq!(recv_app(&mut phone, &cipher).await["kind"], "hello_ack");

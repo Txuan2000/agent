@@ -1,9 +1,9 @@
 use crate::{Ctx, ToolCall};
-use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{BinaryDetection, SearcherBuilder, sinks::UTF8};
 use ignore::{WalkBuilder, overrides::OverrideBuilder};
+use std::path::{Path, PathBuf};
 
 const MAX_LINES: usize = 50;
 const MAX_LINE_CHARS: usize = 200;
@@ -64,10 +64,13 @@ fn files(ctx: &Ctx, glob: Option<&str>) -> Result<Vec<(PathBuf, String)>> {
             ob.add(g).with_context(|| format!("invalid glob {g:?}"))?;
             walk.overrides(ob.build()?);
         }
-        result.extend(walk.build().filter_map(Result::ok)
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter(|e| !ctx.is_denied(e.path().strip_prefix(root).unwrap_or(e.path())))
-            .map(|e| (e.path().to_path_buf(), ctx.rel(e.path()))));
+        result.extend(
+            walk.build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .filter(|e| !ctx.is_denied(e.path().strip_prefix(root).unwrap_or(e.path())))
+                .map(|e| (e.path().to_path_buf(), ctx.rel(e.path()))),
+        );
     }
     Ok(result)
 }
@@ -200,5 +203,4 @@ mod tests {
             assert_eq!(search_alias(cmd, &d), None, "{cmd}");
         }
     }
-
 }

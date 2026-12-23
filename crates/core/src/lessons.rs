@@ -31,12 +31,8 @@ pub fn relevant(lessons: &[String], task: &str) -> Vec<String> {
     let per_lesson: Vec<Vec<String>> = lessons.iter().map(|l| words(l)).collect();
     let common = |w: &String| per_lesson.len() >= 3 && per_lesson.iter().filter(|ws| ws.contains(w)).count() * 2 > per_lesson.len();
     let want: Vec<String> = words(task).into_iter().filter(|w| !common(w)).collect();
-    let mut scored: Vec<(usize, &String)> = lessons
-        .iter()
-        .zip(&per_lesson)
-        .map(|(l, have)| (want.iter().filter(|w| have.contains(w)).count(), l))
-        .filter(|(n, _)| *n >= 2)
-        .collect();
+    let mut scored: Vec<(usize, &String)> =
+        lessons.iter().zip(&per_lesson).map(|(l, have)| (want.iter().filter(|w| have.contains(w)).count(), l)).filter(|(n, _)| *n >= 2).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0)); // stable: older lessons first on ties
     scored.into_iter().take(MAX_PER_TASK).map(|(_, l)| l.clone()).collect()
 }
@@ -63,7 +59,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("agent-lessons-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         assert!(load(&root).is_empty());
-        append(&root, "File type globs live in crates/ignore/src/default_types.rs; add to the existing type's list.", "Thêm Pipfile vào loại file toml").unwrap();
+        append(&root, "File type globs live in crates/ignore/src/default_types.rs; add to the existing type's list.", "Thêm Pipfile vào loại file toml")
+            .unwrap();
         append(&root, "User-facing warnings are printed from crates/core/main.rs.", "Dịch cảnh báo").unwrap();
         let all = load(&root);
         assert_eq!(all.len(), 2);

@@ -58,8 +58,14 @@ fn load(file: &Path, default_name: &str) -> Option<Skill> {
     let (meta, body) = split_frontmatter(&text);
     let field = |k: &str| field(meta, k);
     let body = body.trim().to_string();
-    let description = field("description").filter(|d| !d.is_empty()).unwrap_or_else(|| body.lines().next().unwrap_or("").trim_start_matches('#').trim().to_string());
-    Some(Skill { name: field("name").filter(|n| !n.is_empty()).unwrap_or_else(|| default_name.to_string()), description, body, dir: file.parent()?.to_path_buf() })
+    let description =
+        field("description").filter(|d| !d.is_empty()).unwrap_or_else(|| body.lines().next().unwrap_or("").trim_start_matches('#').trim().to_string());
+    Some(Skill {
+        name: field("name").filter(|n| !n.is_empty()).unwrap_or_else(|| default_name.to_string()),
+        description,
+        body,
+        dir: file.parent()?.to_path_buf(),
+    })
 }
 
 /// A top-level `key: value` from YAML frontmatter, including folded `key: >` / `key: |` blocks.

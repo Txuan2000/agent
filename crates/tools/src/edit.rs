@@ -69,10 +69,13 @@ fn reindent(search: &str, replace: &str, matched: &[&str]) -> String {
     if s_ind == f_ind || &r_first[..indent(r_first)] != s_ind {
         return replace.to_string(); // indentation already right, or replace was written for the file
     }
-    let mut out: Vec<String> = replace.lines().map(|l| match l.strip_prefix(s_ind) {
-        Some(rest) if !l.trim().is_empty() => format!("{f_ind}{rest}"),
-        _ => l.to_string(),
-    }).collect();
+    let mut out: Vec<String> = replace
+        .lines()
+        .map(|l| match l.strip_prefix(s_ind) {
+            Some(rest) if !l.trim().is_empty() => format!("{f_ind}{rest}"),
+            _ => l.to_string(),
+        })
+        .collect();
     if replace.ends_with('\n') {
         out.push(String::new());
     }

@@ -58,9 +58,9 @@ impl Store {
 
     /// Sessions in `root` that changed at least one file, newest first.
     pub fn changing_sessions(&self, root: &Path, limit: usize) -> Result<Vec<(i64, String)>> {
-        let mut st = self.conn.prepare(
-            "select id, task from sessions s where root = ?1 and exists (select 1 from snapshots where session = s.id) order by id desc limit ?2",
-        )?;
+        let mut st = self
+            .conn
+            .prepare("select id, task from sessions s where root = ?1 and exists (select 1 from snapshots where session = s.id) order by id desc limit ?2")?;
         let rows = st.query_map(params![root.to_string_lossy(), limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }

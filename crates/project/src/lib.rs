@@ -387,7 +387,23 @@ impl Config {
 /// argument). Each runs in an empty folder and answers only: no edit/shell tools, no MCP, no
 /// project instructions, nothing saved.
 pub const ADVISORS: &[(&str, &str, &[&str])] = &[
-    ("claude", "Claude Code", &["claude", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config", "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit", "-p"]),
+    (
+        "claude",
+        "Claude Code",
+        &[
+            "claude",
+            "--output-format",
+            "text",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--disallowedTools",
+            "Bash",
+            "Edit",
+            "Write",
+            "NotebookEdit",
+            "-p",
+        ],
+    ),
     ("codex", "Codex", &["codex", "exec", "--skip-git-repo-check", "-s", "read-only"]),
     ("antigravity", "Antigravity", &["agy", "--sandbox", "--disable-slash-commands", "-p"]),
     ("copilot", "GitHub Copilot", &["copilot", "-s", "--no-custom-instructions", "--disable-builtin-mcps", "-p"]),
@@ -549,8 +565,10 @@ mod tests {
 
     #[test]
     fn providers_json_like_copilot() {
-        let p = Providers::parse(r#"{"providers":[{"name":"gw","baseUrl":"http://10.0.0.2:8083/v1","bearerToken":"t0k"},{"name":"cloud","baseUrl":"https://api.x/v1/","apiKeyEnv":"X_KEY"}],
-            "models":[{"id":"coding","provider":"gw"},{"id":"fast","provider":"gw"},{"id":"fast","provider":"cloud"},{"id":"orphan","provider":"nope"}]}"#);
+        let p = Providers::parse(
+            r#"{"providers":[{"name":"gw","baseUrl":"http://10.0.0.2:8083/v1","bearerToken":"t0k"},{"name":"cloud","baseUrl":"https://api.x/v1/","apiKeyEnv":"X_KEY"}],
+            "models":[{"id":"coding","provider":"gw"},{"id":"fast","provider":"gw"},{"id":"fast","provider":"cloud"},{"id":"orphan","provider":"nope"}]}"#,
+        );
         assert_eq!(p.names(), vec!["gw/coding", "gw/fast", "cloud/fast"]);
         assert!(p.find("fast").is_none(), "ambiguous bare id");
         assert_eq!(p.find("coding").unwrap().0.name, "gw");

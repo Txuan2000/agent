@@ -64,7 +64,9 @@ impl Config {
         if let Some(a) = str_of(&server["addr"], var)? {
             c.addr = a;
         }
-        for (key, slot) in [("max_rooms", &mut c.max_rooms), ("max_clients_per_room", &mut c.max_clients_per_room), ("max_message_bytes", &mut c.max_message_bytes)] {
+        for (key, slot) in
+            [("max_rooms", &mut c.max_rooms), ("max_clients_per_room", &mut c.max_clients_per_room), ("max_message_bytes", &mut c.max_message_bytes)]
+        {
             match &server[key] {
                 Yaml::BadValue | Yaml::Null => {}
                 Yaml::Integer(n) if *n > 0 => *slot = *n as usize,

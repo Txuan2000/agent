@@ -138,7 +138,8 @@ async fn main() -> Result<()> {
         Cmd::Status { json } => {
             let server = &project.config.server;
             let running = client(&project.config)?.health().await;
-            let model = if project.config.is_openai() { project.config.model.clone() } else { project.config.serve.model.as_ref().map(|m| m.display().to_string()) };
+            let model =
+                if project.config.is_openai() { project.config.model.clone() } else { project.config.serve.model.as_ref().map(|m| m.display().to_string()) };
             if json {
                 println!("{}", serde_json::json!({ "server": server, "running": running, "model": model }));
             } else {
@@ -241,7 +242,11 @@ async fn check(project: &Project) -> Result<()> {
     let c = client(&project.config)?;
     c.wait_ready(Duration::from_secs(5)).await?;
     // An OpenAI-compatible server has no /props: n_ctx stays 0 and the config's context_limit applies.
-    let props = if c.is_openai() { serde_json::json!({ "build_info": format!("openai-compatible, model {}", project.config.model.as_deref().unwrap_or("?")) }) } else { c.props().await? };
+    let props = if c.is_openai() {
+        serde_json::json!({ "build_info": format!("openai-compatible, model {}", project.config.model.as_deref().unwrap_or("?")) })
+    } else {
+        c.props().await?
+    };
     let n_ctx = props.pointer("/default_generation_settings/n_ctx").and_then(|v| v.as_u64()).unwrap_or(0);
     println!("server   {} n_ctx={n_ctx} build={}", project.config.server, props["build_info"].as_str().unwrap_or("?"));
     println!("root     {}", project.root.display());

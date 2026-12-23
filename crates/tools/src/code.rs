@@ -88,7 +88,9 @@ fn one(ctx: &Ctx, c: &Call) -> Result<ToolOutput> {
             let (anchor, text) = (s(1, "anchor")?, s(2, "text")?);
             edit::edit(ctx, &s(0, "path")?, &anchor, &format!("{}\n{}", text.trim_end_matches('\n'), anchor))
         }
-        (m, n) => bail!("unknown call {m}.{n}; use repo.read(path, start, end), repo.search(pattern, glob), edit.replace/insert_after/insert_before/create/delete"),
+        (m, n) => {
+            bail!("unknown call {m}.{n}; use repo.read(path, start, end), repo.search(pattern, glob), edit.replace/insert_after/insert_before/create/delete")
+        }
     }
 }
 
@@ -219,7 +221,10 @@ fn parse_string(src: &str, i: usize) -> Result<(String, usize)> {
         let body = &rest[1..];
         for (n, _) in body.match_indices('"') {
             let after = body[n + 1..].trim_start_matches([' ', '\t']);
-            let next_arg = after.strip_prefix(',').map(str::trim_start).is_some_and(|a| a.starts_with(['"', '\'', 'r', '-']) || a.starts_with(|c: char| c.is_ascii_digit()));
+            let next_arg = after
+                .strip_prefix(',')
+                .map(str::trim_start)
+                .is_some_and(|a| a.starts_with(['"', '\'', 'r', '-']) || a.starts_with(|c: char| c.is_ascii_digit()));
             let end_call = after.strip_prefix(')').is_some_and(|a| {
                 let a = a.trim_start_matches([' ', '\t']);
                 a.is_empty() || a.starts_with('\n') || a.starts_with("\r\n") || a.starts_with('#')
@@ -275,7 +280,10 @@ mod tests {
         let dir = crate::testutil::tmp();
         std::fs::write(dir.join("a.rs"), "fn a() {\n    1\n}\n").unwrap();
         let ctx = crate::testutil::ctx(&dir);
-        let ok = run(&ctx, "repo.read(\"a.rs\")\nedit.replace(\"a.rs\", \"    1\", \"    2\")\nedit.insert_after(\"a.rs\", \"}\", \"fn b() {}\")\nedit.create(\"b.rs\", \"x\")");
+        let ok = run(
+            &ctx,
+            "repo.read(\"a.rs\")\nedit.replace(\"a.rs\", \"    1\", \"    2\")\nedit.insert_after(\"a.rs\", \"}\", \"fn b() {}\")\nedit.create(\"b.rs\", \"x\")",
+        );
         assert!(!ok.is_error, "{}", ok.text);
         assert_eq!(ok.edited.len(), 3);
         assert_eq!(std::fs::read_to_string(dir.join("a.rs")).unwrap(), "fn a() {\n    2\n}\nfn b() {}\n");

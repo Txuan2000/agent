@@ -198,7 +198,9 @@ fn footer(edited: &[String], verified: Option<bool>, failed: Option<&str>) -> St
     let files = edited.join(", ");
     let undo = "/undo (or `agent undo`) reverts";
     match failed {
-        None if edited.is_empty() => yellow("⚠ No file was changed. If you expected a change, name the file or function in the request, or /ask for a second opinion."),
+        None if edited.is_empty() => {
+            yellow("⚠ No file was changed. If you expected a change, name the file or function in the request, or /ask for a second opinion.")
+        }
         None if verified == Some(true) => format!("{} {}", green("✓"), dim(&format!("changed {files} · verify passed · {undo}"))),
         None => yellow(&format!("⚠ changed {files} without automatic verification (no verify command): review the diff above · {undo}")),
         Some(reason) => {
@@ -216,10 +218,21 @@ fn footer(edited: &[String], verified: Option<bool>, failed: Option<&str>) -> St
 
 impl Term {
     pub fn new(yes: bool) -> Self {
-        Self { yes, advisors: agent_project::Config::default().advisors(), reasoning: false, ctx: 0, spinner: None, edited: Vec::new(), verified: None, input: None }
+        Self {
+            yes,
+            advisors: agent_project::Config::default().advisors(),
+            reasoning: false,
+            ctx: 0,
+            spinner: None,
+            edited: Vec::new(),
+            verified: None,
+            input: None,
+        }
     }
 
-    pub fn set_input(&mut self, input: ApprovalInput) { self.input = Some(input); }
+    pub fn set_input(&mut self, input: ApprovalInput) {
+        self.input = Some(input);
+    }
 
     pub fn confirm(&mut self, question: &str, default_yes: bool) -> bool {
         self.quiet();
@@ -249,7 +262,9 @@ impl Term {
             answer
         } else {
             let mut line = String::new();
-            if std::io::stdin().lock().read_line(&mut line).is_err() { return false; }
+            if std::io::stdin().lock().read_line(&mut line).is_err() {
+                return false;
+            }
             match line.trim().to_lowercase().as_str() {
                 "y" | "yes" => true,
                 "n" | "no" | "" => default_yes,
@@ -298,7 +313,9 @@ impl Ui for Term {
                     ))
                 )
             }
-            Event::Advice { text: Some(t), .. } => eprint!("{} {}\n{}", cyan("✦"), bold("Advice from the cloud advisor"), result_block(t, 30, |s| s.to_string())),
+            Event::Advice { text: Some(t), .. } => {
+                eprint!("{} {}\n{}", cyan("✦"), bold("Advice from the cloud advisor"), result_block(t, 30, |s| s.to_string()))
+            }
             Event::Advice { note: Some(n), .. } => eprintln!("{}", dim(&format!("  advisor: {n}"))),
             Event::Advice { .. } => {}
             Event::Lessons { lessons } => eprintln!("{}", dim(&format!("  · {} lesson(s) from .agent/lessons.md apply to this request", lessons.len()))),
@@ -401,7 +418,15 @@ fn run_with_timeout(cmd: &str, args: &[String], prompt: &str, limit: Duration) -
         // each CLI's own login key is what it authenticates with, not data for the model
         let login = matches!(
             k.as_str(),
-            "GH_TOKEN" | "GITHUB_TOKEN" | "COPILOT_GITHUB_TOKEN" | "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" | "OPENAI_API_KEY" | "CODEX_API_KEY" | "GEMINI_API_KEY" | "GOOGLE_API_KEY"
+            "GH_TOKEN"
+                | "GITHUB_TOKEN"
+                | "COPILOT_GITHUB_TOKEN"
+                | "ANTHROPIC_API_KEY"
+                | "CLAUDE_CODE_OAUTH_TOKEN"
+                | "OPENAI_API_KEY"
+                | "CODEX_API_KEY"
+                | "GEMINI_API_KEY"
+                | "GOOGLE_API_KEY"
         );
         if agent_core::outbound::is_secret_name(&k) && !login {
             command.env_remove(&k);

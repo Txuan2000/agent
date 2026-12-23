@@ -131,7 +131,14 @@ impl Ctx {
         Self::new_with_read_roots(root, &[], false, bash, run_timeout, max_output)
     }
 
-    pub fn new_with_read_roots(root: &Path, extra_read_roots: &[PathBuf], read_all: bool, bash: PathBuf, run_timeout: Duration, max_output: usize) -> Result<Self> {
+    pub fn new_with_read_roots(
+        root: &Path,
+        extra_read_roots: &[PathBuf],
+        read_all: bool,
+        bash: PathBuf,
+        run_timeout: Duration,
+        max_output: usize,
+    ) -> Result<Self> {
         let mut b = GlobSetBuilder::new();
         for p in DENY {
             b.add(GlobBuilder::new(p).case_insensitive(true).build()?);
@@ -142,14 +149,18 @@ impl Ctx {
             let path = if path.is_absolute() { path.clone() } else { root.join(path) };
             let path = std::fs::canonicalize(&path).with_context(|| format!("cannot resolve read_only_dirs entry {}", path.display()))?;
             anyhow::ensure!(path.is_dir(), "read_only_dirs entry {} is not a directory", path.display());
-            if !read_roots.contains(&path) { read_roots.push(path); }
+            if !read_roots.contains(&path) {
+                read_roots.push(path);
+            }
         }
         Ok(Self { root, read_roots, read_all, bash, run_timeout, max_output, deny: b.build()? })
     }
 
     pub fn is_denied(&self, rel: &Path) -> bool {
         let name = rel.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if name == ".env" || name.starts_with(".env.local.") { return true; }
+        if name == ".env" || name.starts_with(".env.local.") {
+            return true;
+        }
         if name.starts_with(".env.") && ALLOW_ENV_SUFFIX.iter().any(|s| name.ends_with(s)) {
             return false;
         }
@@ -188,7 +199,9 @@ impl Ctx {
 
     /// Resolve a path for reading. Extra roots are read-only and must be named by absolute path.
     pub fn resolve_read(&self, path: &str) -> Result<PathBuf> {
-        if let Ok(p) = self.resolve(path) { return Ok(p); }
+        if let Ok(p) = self.resolve(path) {
+            return Ok(p);
+        }
         let requested = Path::new(path);
         anyhow::ensure!(requested.is_absolute(), "path {path} is outside the project; use an absolute path under a configured read_only_dirs entry");
         let canonical = std::fs::canonicalize(requested).with_context(|| format!("cannot resolve {path}"))?;
@@ -203,7 +216,9 @@ impl Ctx {
             anyhow::ensure!(same_drive, "read_all permits paths only on the project drive");
             let mut rel = PathBuf::new();
             for component in canonical.components() {
-                if !matches!(component, Component::Prefix(_) | Component::RootDir) { rel.push(component.as_os_str()); }
+                if !matches!(component, Component::Prefix(_) | Component::RootDir) {
+                    rel.push(component.as_os_str());
+                }
             }
             anyhow::ensure!(!self.is_denied(&rel), "access to {path} is blocked (secrets or VCS internals)");
             return Ok(canonical);
@@ -215,7 +230,9 @@ impl Ctx {
         p.strip_prefix(&self.root).unwrap_or(p).to_string_lossy().replace('\\', "/")
     }
 
-    pub fn read_roots(&self) -> &[PathBuf] { &self.read_roots }
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read_roots
+    }
 }
 
 pub async fn execute(call: &ToolCall, ctx: &Ctx, cancel: &CancellationToken) -> ToolOutput {

@@ -335,7 +335,14 @@ fn locate(text: &str, search: &str) -> Result<(std::ops::Range<usize>, Vec<bool>
         return Err(n);
     }
     let want: Vec<&str> = search.lines().collect();
-    let lines: Vec<(usize, &str)> = text.split_inclusive('\n').scan(0, |at, l| { let s = *at; *at += l.len(); Some((s, l)) }).collect();
+    let lines: Vec<(usize, &str)> = text
+        .split_inclusive('\n')
+        .scan(0, |at, l| {
+            let s = *at;
+            *at += l.len();
+            Some((s, l))
+        })
+        .collect();
     let mut hits = Vec::new();
     for i in 0..lines.len().saturating_sub(want.len().saturating_sub(1)) {
         let mut marks = Vec::new();
@@ -370,7 +377,8 @@ pub fn plan_edits(project: &Project, edits: &[ToolCall]) -> Result<Vec<PlannedEd
         let i = match plans.iter().position(|pl| pl.path == p) {
             Some(i) => i,
             None => {
-                let before = if p.exists() { Some(std::fs::read_to_string(&p).map_err(|e| format!("cannot read {rel}: {e}"))?.replace("\r\n", "\n")) } else { None };
+                let before =
+                    if p.exists() { Some(std::fs::read_to_string(&p).map_err(|e| format!("cannot read {rel}: {e}"))?.replace("\r\n", "\n")) } else { None };
                 plans.push(PlannedEdit { rel: rel.clone(), path: p.clone(), after: before.clone().unwrap_or_default(), before });
                 plans.len() - 1
             }
@@ -385,7 +393,8 @@ pub fn plan_edits(project: &Project, edits: &[ToolCall]) -> Result<Vec<PlannedEd
         }
         let (range, marks) = locate(&plan.after, search).map_err(|n| format!("{rel}: the reviewer's SEARCH text matches {n} places (needs exactly 1)"))?;
         // a SEARCH line that carried the diff marker means its REPLACE line carries it too
-        let fixed: Vec<&str> = replace.lines().enumerate().map(|(k, l)| if marks.get(k) == Some(&true) { l.strip_prefix(' ').unwrap_or(l) } else { l }).collect();
+        let fixed: Vec<&str> =
+            replace.lines().enumerate().map(|(k, l)| if marks.get(k) == Some(&true) { l.strip_prefix(' ').unwrap_or(l) } else { l }).collect();
         plan.after.replace_range(range, &fixed.join("\n"));
     }
     // trial: the reviewer sent SEARCH == REPLACE (both kept the stray space it meant to remove)
@@ -451,9 +460,14 @@ pub fn system_prompt(project: &Project) -> String {
     let map = repo_map_text(project);
     let mut system = prompt::system(&project.root, project.config.code_mode);
     if project.config.read_all {
-        system.push_str("\nRead permission: read_all is enabled; read commands may open paths anywhere on this drive, except blocked secrets and VCS internals.\n");
+        system.push_str(
+            "\nRead permission: read_all is enabled; read commands may open paths anywhere on this drive, except blocked secrets and VCS internals.\n",
+        );
     } else if !project.config.read_only_dirs.is_empty() {
-        system.push_str(&format!("\nAdditional read-only directories: {}\n", project.config.read_only_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
+        system.push_str(&format!(
+            "\nAdditional read-only directories: {}\n",
+            project.config.read_only_dirs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+        ));
     }
     system + &prompt::project(&project.stacks(), verify.as_deref(), project.agents_md().as_deref(), map.as_deref())
 }
@@ -601,7 +615,14 @@ Continue from here. Re-read a file before editing it."
 
     async fn run(&mut self, msgs: &mut Vec<Message>, task: &str) -> Result<Outcome> {
         let cfg = self.project.config.clone();
-        let ctx = Ctx::new_with_read_roots(&self.project.root, &cfg.read_only_dirs, cfg.read_all, self.project.bash(), Duration::from_secs(cfg.run_timeout_secs), MAX_OUTPUT)?;
+        let ctx = Ctx::new_with_read_roots(
+            &self.project.root,
+            &cfg.read_only_dirs,
+            cfg.read_all,
+            self.project.bash(),
+            Duration::from_secs(cfg.run_timeout_secs),
+            MAX_OUTPUT,
+        )?;
         let schema = agent_tools::schema_for(cfg.code_mode);
         let verify = self.project.verify_command();
         // first error line of every failed verification, to tell the model what it already tried
@@ -734,11 +755,14 @@ Continue from here. Re-read a file before editing it."
             let out = if repeats >= MAX_REPEATS {
                 ToolOutput::err(format!(
                     "You have repeated this exact {} call {} times. This attempt was not run. Use the result already in the conversation, choose a different path or line range, or finish the task; do not repeat this call again.",
-                    call.name(), repeats + 1
+                    call.name(),
+                    repeats + 1
                 ))
             } else if repeats > 0 {
                 // eval: warning but still running repeats let the model loop on the same empty search
-                ToolOutput::err("Not run: you already made this exact call and nothing was edited since, so the result would be the same. Use the earlier result, or make a different call (another pattern, read_file, edit).")
+                ToolOutput::err(
+                    "Not run: you already made this exact call and nothing was edited since, so the result would be the same. Use the earlier result, or make a different call (another pattern, read_file, edit).",
+                )
             } else if needs_ok && !self.ui.approve(&call) {
                 self.emit(Event::Denied { call: call.clone() });
                 ToolOutput::err("The user denied this action. Choose another approach or call done.")
@@ -877,7 +901,9 @@ mod tests {
     #[test]
     fn verify_digest_keeps_errors_only() {
         let noise = "   Compiling x v0.1.0\n".repeat(200);
-        let out = format!("{noise}warning: unused variable: `a`\n --> src/a.rs:1:5\n\nerror[E0308]: mismatched types\n --> src/b.rs:3:9\n  |\n3 |     x\n\nerror: could not compile `x`\n");
+        let out = format!(
+            "{noise}warning: unused variable: `a`\n --> src/a.rs:1:5\n\nerror[E0308]: mismatched types\n --> src/b.rs:3:9\n  |\n3 |     x\n\nerror: could not compile `x`\n"
+        );
         let d = verify_digest(&out, 2500);
         assert!(d.contains("error[E0308]") && d.contains("src/b.rs:3:9"), "{d}");
         assert!(!d.contains("Compiling") && !d.contains("unused variable") && !d.contains("could not compile"), "{d}");
@@ -1210,7 +1236,10 @@ mod tests {
         assert!(review_request(&p, &store).unwrap().0.outbound.text.contains("Task:\nAdd *.tofu to the tf type"));
         // a newer task that was undone shows no diff, so review falls back to the older change
         let llm = Fake {
-            replies: RefCell::new(vec![r#"{"tool":"edit","args":{"path":"x.rs","search":"","replace":"stray\n"}}"#, r#"{"tool":"done","args":{"summary":"x"}}"#]),
+            replies: RefCell::new(vec![
+                r#"{"tool":"edit","args":{"path":"x.rs","search":"","replace":"stray\n"}}"#,
+                r#"{"tool":"done","args":{"summary":"x"}}"#,
+            ]),
             seen: RefCell::new(vec![]),
         };
         run(&llm, &p, &store, &mut ui, "unrelated edit", &CancellationToken::new()).await.unwrap();
@@ -1279,7 +1308,13 @@ mod tests {
         let (p, store) = setup(None);
         const S: &str = r#"{"tool":"search","args":{"pattern":"needle"}}"#;
         let llm = Fake {
-            replies: RefCell::new(vec![S, r#"{"tool":"edit","args":{"path":"n.txt","search":"","replace":"needle"}}"#, S, S, r#"{"tool":"done","args":{"summary":"ok"}}"#]),
+            replies: RefCell::new(vec![
+                S,
+                r#"{"tool":"edit","args":{"path":"n.txt","search":"","replace":"needle"}}"#,
+                S,
+                S,
+                r#"{"tool":"done","args":{"summary":"ok"}}"#,
+            ]),
             seen: RefCell::new(vec![]),
         };
         let mut ui = Rec { events: vec![], approve: false, busy: vec![], asked: vec![], reply: None };
