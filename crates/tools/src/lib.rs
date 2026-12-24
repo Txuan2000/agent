@@ -9,10 +9,6 @@ mod read;
 mod run;
 mod search;
 
-pub fn has_git_repo(ctx: &Ctx) -> bool {
-    git::available(ctx)
-}
-
 pub use edit::unified;
 pub use map::repo_map;
 pub use read::read_alias;

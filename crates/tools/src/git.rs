@@ -15,10 +15,6 @@ const EXCLUDED_PATHS: &[&str] = &[
     ":(exclude,icase,glob)**/id_ed25519*",
 ];
 
-pub fn available(ctx: &Ctx) -> bool {
-    Command::new("git").args(["rev-parse", "--is-inside-work-tree"]).current_dir(&ctx.root).output().is_ok_and(|o| o.status.success())
-}
-
 pub fn status(ctx: &Ctx) -> Result<String> {
     let out = Command::new("git")
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
