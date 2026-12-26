@@ -1,0 +1,66 @@
+import tools
+import std.process
+
+fn max_diff() -> int:
+    return 12000
+
+fn git(root: str, args: list[str]) -> Result[process.Output, str]:
+    var options = process.options()
+    options.cwd = root
+    options.timeout_ms = 30000
+    var full = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+    full.extend(args)
+    match process.run_with("git", full, options):
+        Ok(out) => return Ok(out)
+        Err(process.Error.TimedOut) => return Err("git took longer than 30s")
+        Err(process.Error.NotFound(m) | process.Error.PermissionDenied(m) | process.Error.Other(m)) => return Err(f"cannot start git: {m}")
+
+fn visible_status(raw: str) -> str:
+    let records = raw.split("\0")
+    var out: list[str] = []
+    var i = 0
+    while i < records.len():
+        let record = records[i]
+        i += 1
+        if record.len() < 4:
+            continue
+        let moved = record.slice(0, 2).contains("R") or record.slice(0, 2).contains("C")
+        var other = ""
+        if moved and i < records.len():
+            other = records[i]
+            i += 1
+        if not tools.is_denied(record.slice(3, record.len())) and (other == "" or not tools.is_denied(other)):
+            out.push(f"{record} <- {other}" if other != "" else record)
+    if out.is_empty():
+        return "Working tree clean (excluding blocked secret paths)."
+    return out.join("\n")
+
+fn status(root: str) -> Result[str, str]:
+    let out = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])?
+    if out.code != 0:
+        return Err(f"git status failed: {out.stderr.trim()}")
+    return Ok(tools.clip(visible_status(out.stdout), tools.max_output()))
+
+fn visible_diff(raw: str) -> str:
+    var out: list[str] = []
+    var shown = true
+    for line in raw.lines():
+        if line.starts_with("diff --git "):
+            let parts = line.split(" b/")
+            let name = parts[parts.len() - 1]
+            shown = not tools.is_denied(name.strip_suffix("\"").unwrap_or(name))
+        if shown:
+            out.push(line)
+    if out.is_empty():
+        return "No tracked changes (excluding blocked secret paths)."
+    return out.join("\n")
+
+fn diff(root: str, wanted: str) -> Result[str, str]:
+    let target = tools.resolve(root, wanted)? if wanted != "" else "."
+    let has_head = git(root, ["rev-parse", "--verify", "HEAD"])?.code == 0
+    var args = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "HEAD" if has_head else "--cached", "--"]
+    args.push(target)
+    let out = git(root, args)?
+    if out.code != 0:
+        return Err(f"git diff failed: {out.stderr.trim()}")
+    return Ok(tools.clip(visible_diff(out.stdout), max_diff()))

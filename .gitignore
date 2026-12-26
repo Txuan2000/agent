@@ -6,3 +6,4 @@
 eval/repos/
 .claude/settings.local.json
 eval/preflight/logs/
+/dg/build

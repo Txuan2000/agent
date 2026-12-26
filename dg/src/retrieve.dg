@@ -1,0 +1,105 @@
+import tools
+import std.bin
+import std.fs
+import std.ignore
+import std.sqlite
+
+struct Found:
+    file: str
+    line: str
+
+fn failed(e: sqlite.Error) -> str:
+    return f"search index: {e.text}"
+
+fn words(keywords: list[str]) -> list[str]:
+    var out: list[str] = []
+    for k in keywords:
+        var word = ""
+        var lower_before = false
+        for c in (k + " ").chars():
+            let ascii = c.to_int() < 128 and (c.is_alpha() or c.is_digit())
+            let upper = c >= 'A' and c <= 'Z'
+            if (not ascii or (upper and lower_before)) and word != "":
+                if word.len() >= 3 and not common().contains(word) and not out.contains(word):
+                    out.push(word)
+                word = ""
+            if ascii:
+                word += f"{c}".to_lower()
+            lower_before = ascii and not upper
+    return out
+
+fn common() -> list[str]:
+    return ["the", "and", "for", "with", "from", "that", "this", "file", "files", "code", "function", "value", "default", "change"]
+
+fn spread(file: str) -> str:
+    return file.replace("/", " ").replace("_", " ").replace(".", " ").replace("-", " ")
+
+fn index(root: str) -> Result[sqlite.Db, str]:
+    let db = sqlite.open(":memory:").map_err(fn(e): failed(e))?
+    db.script("create virtual table docs using fts5(words, body, file unindexed, tokenize = 'unicode61'); begin;").map_err(fn(e): failed(e))?
+    var count = 0
+    for f in ignore.walk(root, ignore.options())?:
+        if count == 20000:
+            break
+        if f.size > 262144 or tools.is_denied(f.rel):
+            continue
+        let bytes = fs.read_bytes(f.path).unwrap_or([])
+        if bytes.contains(0):
+            continue
+        count += 1
+        db.query("insert into docs(words, body, file) values (?, ?, ?)", [sqlite.Value.Text(spread(f.rel) + " " + f.rel), sqlite.Value.Text(bin.lossy_text(bytes)), sqlite.Value.Text(f.rel)]).map_err(fn(e): failed(e))?
+    db.script("commit;").map_err(fn(e): failed(e))?
+    return Ok(db)
+
+fn hits(text: str, words: list[str]) -> int:
+    let lower = text.to_lower()
+    return words.filter(fn(w): lower.contains(w)).len()
+
+fn best_line(body: str, words: list[str]) -> (int, str):
+    var best = 0
+    var shown = ""
+    let rows = body.lines()
+    for i in range(rows.len()):
+        let n = hits(rows[i], words)
+        if n > best:
+            best = n
+            shown = f"{i + 1}: {tools.cut(rows[i].trim(), 160)}"
+    return (best, shown)
+
+fn text_in(v: sqlite.Value) -> str:
+    match v:
+        sqlite.Value.Text(t) => return t
+        _ => return ""
+
+fn rank(db: sqlite.Db, words: list[str], limit: int) -> Result[list[Found], str]:
+    if words.is_empty():
+        return Ok([])
+    var seen: list[str] = []
+    var scored: list[(int, Found)] = []
+    for joiner in [" AND ", " OR "]:
+        let query = words.map(fn(w): f"\"{w}\"").join(joiner)
+        for row in db.query("select file, body from docs where docs match ? order by bm25(docs, 8.0, 1.0) limit ?", [sqlite.Value.Text(query), sqlite.Value.Int(limit * 6)]).map_err(fn(e): failed(e))?:
+            let file = text_in(row[0])
+            if seen.contains(file):
+                continue
+            seen.push(file)
+            let (count, line) = best_line(text_in(row[1]), words)
+            scored.push((hits(spread(file), words) * 3 + count, Found(file=file, line=line)))
+        if seen.len() >= limit * 6:
+            break
+    scored.sort_by(fn(a, b): b.0 - a.0)
+    return Ok(tools.first(scored, limit).map(fn(s): s.1))
+
+fn find(root: str, words: list[str]) -> Result[list[Found], str]:
+    let db = index(root)?
+    let found = rank(db, words, 3)
+    db.close()
+    return found
+
+fn render(keywords: list[str], files: list[Found]) -> str:
+    var out = f"Files most likely related to this request (keyword search for: {keywords.join(", ")}; may be wrong, check before editing):"
+    for f in files:
+        out += f"\n- {f.file}"
+        if f.line != "":
+            out += f"\n    {f.line}"
+    return out

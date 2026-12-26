@@ -199,3 +199,25 @@ node vscode/test/protocol.test.js               # editor protocol end to end (ne
 Tasks are `eval/tasks/<name>/{task.toml, repo/, solution/}`; `source = "../../.."` in `task.toml` uses a real
 codebase (this repo) instead of `repo/`. Results append to `eval/results.jsonl`.
 Rule: keep a change only if the pass rate, tokens or time improve.
+
+## Dungeon rewrite
+
+`dg/` is the agent, the relay and the eval runner in Dungeon (needs `dg` 0.1.2; Windows). It reads the same config
+files, `agent.db`, lessons and skills as the Rust version, speaks the same `--json` protocol to the VS Code extension
+and the same phone protocol, so either agent works with either relay. In `dg/`:
+
+```
+dg build --release                                       # build/windows-x64/agent.exe
+dg build src/relay_main.dg --release -o relay.exe        # add --target linux-arm64 for a Raspberry Pi
+dg build src/eval.dg --release -o eval.exe               # run from the repo root; --help lists the options
+dg test src/tests.dg
+dg verify src/main.dg                                    # proves the functions that carry requires/ensures/invariant
+```
+
+Differences from the Rust version:
+
+- The relay reads the phone page from the `web` folder next to it (`dg/web`), or from `server.web` in `relay.yml`.
+- A repo's own config cannot set the API key, the advisor command, the allowed commands, the programs to start or the
+  relay. It can name another model server, but your API key is then not sent there.
+- `eval` uses the server of your own config unless `--server` is given.
+- In Git Bash's own window (mintty) the console runs in plain mode; use Windows Terminal for the full one.

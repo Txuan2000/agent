@@ -1,0 +1,448 @@
+import advisor
+import config
+import outbound
+import stop
+import terminal
+import tools
+import ui
+import std.base64
+import std.bin
+import std.crypto
+import std.fetch
+import std.fs
+import std.json
+import std.os
+import std.path
+import std.process
+import std.qr
+import std.random
+import std.task
+import std.thread
+import std.webrtc
+import std.ws
+
+struct Phone:
+    id: str
+    hello: bool
+    peer: Option[webrtc.Peer]
+    channel: Option[int]
+
+struct Remote:
+    base: str
+    link: str
+    stun: list[str]
+    token: Rc[str]
+    socket: Rc[Option[ws.Socket]]
+    phones: Rc[list[Phone]]
+    backlog: Rc[list[str]]
+    queue: Rc[list[str]]
+    pending: Rc[dict[int, thread.Sender[Option[bool]]]]
+    next: Rc[int]
+    status: Rc[str]
+    models: Rc[str]
+    paired: Rc[bool]
+    stopped: Rc[bool]
+    refused: Rc[str]
+    outbox: thread.Sender[(str, str)]
+    lines: thread.Sender[terminal.Input]
+    cancel: fn()
+
+fn room_for(token: str) -> str:
+    return crypto.hex(crypto.sha256(bin.from_text(token)))
+
+fn key_for(token: str) -> list[u8]:
+    return crypto.sha256(bin.from_text("agent-rc-key:" + token))
+
+fn encrypt(token: str, text: str) -> str:
+    var sealed = random.secure_bytes(12)
+    sealed.extend(crypto.aes_gcm_seal(key_for(token), sealed, bin.from_text(text), []))
+    return base64.encode(sealed)
+
+fn decrypt(token: str, text: str) -> Option[str]:
+    let sealed = base64.decode(text)?
+    if sealed.len() < 28:
+        return None
+    let plain = crypto.aes_gcm_open(key_for(token), sealed.slice(0, 12), sealed.slice(12, sealed.len()), [])?
+    return bin.to_text(plain, 0, plain.len())
+
+fn message(kind: str, fields: list[(str, json.Value)]) -> str:
+    return json.to_str(ui.event(kind, fields))
+
+fn relay_message(to: str, data: json.Value) -> ws.Message:
+    return ws.Message.Text(json.to_str(json.obj([("t", ui.text("send")), ("to", ui.text(to)), ("data", data)])))
+
+impl Remote:
+    fn count(self) -> int:
+        return self.phones.get().filter(fn(p): p.hello).len()
+
+    fn note(self):
+        let known = self.phones.get().filter(fn(p): p.hello)
+        let direct = known.filter(fn(p): p.channel.is_some()).len()
+        self.status.set(f"{known.len()} phone(s) connected: {direct} direct (P2P), {known.len() - direct} through the relay (encrypted)" if not known.is_empty() else "waiting for a phone")
+
+    fn change(self, id: str, edit: fn(Phone) -> Phone):
+        self.phones.set(self.phones.get().map(fn(p): edit(p) if p.id == id else p))
+        self.note()
+
+    fn publish_transient(self, text: str):
+        for p in self.phones.get():
+            if p.hello:
+                self.outbox.send((p.id, text))
+
+    fn publish(self, text: str):
+        self.backlog.update(fn(b: inout list[str]): keep_last(b, text))
+        self.publish_transient(text)
+
+    fn queue_state(self) -> str:
+        return message("queue", [("items", ui.texts(self.queue.get()))])
+
+    fn set_models(self, items: list[str], current: str):
+        self.models.set(message("models", [("items", ui.texts(items)), ("current", ui.text(current))]))
+        self.publish_transient(self.models.get())
+
+    fn next_task(self) -> Option[str]:
+        let waiting = self.queue.get()
+        if waiting.is_empty():
+            return None
+        self.queue.set(waiting.slice(1, waiting.len()))
+        self.publish_transient(self.queue_state())
+        return Some(waiting[0])
+
+    fn seal_to(self, s: ws.Socket, id: str, text: str) -> bool:
+        return s.send(relay_message(id, ui.event("enc", [("v", ui.text(encrypt(self.token.get(), text)))])))
+
+    fn resolve(self, id: int, ok: Option[bool]):
+        var pending = self.pending.get()
+        match pending.remove(id):
+            Some(tx) => tx.send(ok)
+            None => pass
+        self.pending.set(pending)
+
+    fn abandon(self):
+        for id in self.pending.get():
+            self.resolve(id, None)
+
+    fn ask(self, what: str, fields: list[(str, json.Value)]) -> task.Task[Option[bool]]:
+        return ask(self, what, fields)
+
+    fn stop(self):
+        let said = self.socket.get()
+        self.stopped.set(true)
+        self.abandon()
+        match said:
+            Some(s) =>
+                for p in self.phones.get():
+                    if p.hello:
+                        let sent = self.seal_to(s, p.id, message("rc_stopped", []))
+                s.close(1000, "stopped")
+            None => pass
+        let gone = fs.remove(qr_file())
+
+    fn begin_answer(self, s: ws.Socket, id: str, offer: str) -> task.Task[()]:
+        return answer(self, s, id, offer)
+
+    fn begin_close(self, p: webrtc.Peer) -> task.Task[()]:
+        return close_peer(p)
+
+    fn drop_phone(self, id: str):
+        for p in self.phones.get():
+            if p.id == id:
+                match p.peer:
+                    Some(peer) =>
+                        let closing = self.begin_close(peer)
+                    None => pass
+        self.phones.set(self.phones.get().filter(fn(p): p.id != id))
+        self.note()
+
+    fn from_phone(self, s: ws.Socket, id: str, text: str) -> bool:
+        let v = json.parse(text).unwrap_or(json.Value.Null)
+        let kind = ui.text_at(v, "type")
+        if kind != "hello" and not self.paired.get():
+            return false
+        match kind:
+            "hello" =>
+                if not self.paired.get():
+                    let fresh = crypto.hex(random.secure_bytes(20))
+                    if self.seal_to(s, id, message("rekey", [("t", ui.text(fresh))])):
+                        self.paired.set(true)
+                        self.token.set(fresh)
+                        self.lines.send(terminal.Input.Paired)
+                        return true
+                    return false
+                self.change(id, fn(p): Phone(id=p.id, hello=true, peer=p.peer, channel=p.channel))
+                let events = self.backlog.get()
+                self.outbox.send((id, message("hello_ack", [("events", ui.number(events.len()))])))
+                for e in events:
+                    self.outbox.send((id, e))
+                if self.models.get() != "":
+                    self.outbox.send((id, self.models.get()))
+                self.outbox.send((id, self.queue_state()))
+            "task" =>
+                let wanted = ui.text_at(v, "text").trim()
+                if wanted != "":
+                    self.queue.update(fn(q: inout list[str]): q.push(wanted))
+                    self.publish_transient(self.queue_state())
+                    self.lines.send(terminal.Input.Phone)
+            "dequeue" =>
+                let at = ui.int_at(v, "index")
+                var waiting = self.queue.get()
+                if json.get(v, "index").is_some() and at >= 0 and at < waiting.len():
+                    let dropped = waiting.remove(at)
+                    self.queue.set(waiting)
+                    self.publish_transient(self.queue_state())
+            "model" =>
+                if ui.text_at(v, "name") != "":
+                    self.lines.send(terminal.Input.Model(ui.text_at(v, "name")))
+            "cancel" =>
+                self.abandon()
+                let cancel = self.cancel
+                cancel()
+            "approve" => self.resolve(ui.int_at(v, "id"), Some(ui.bool_at(v, "ok")))
+            _ => pass
+        return false
+
+fn on_channel(p: Phone, channel: Option[int]) -> Phone:
+    return Phone(id=p.id, hello=p.hello, peer=p.peer, channel=channel)
+
+fn await_answer(all: inout dict[int, thread.Sender[Option[bool]]], id: int, tx: thread.Sender[Option[bool]]):
+    all[id] = tx
+
+fn keep_last(all: inout list[str], text: str):
+    all.push(text)
+    if all.len() > 300:
+        let oldest = all.remove(0)
+
+async fn close_peer(p: webrtc.Peer):
+    await p.close()
+
+async fn expire(r: Remote, id: int):
+    await task.sleep_ms(600000)
+    r.resolve(id, None)
+
+async fn ask(r: Remote, what: str, fields: list[(str, json.Value)]) -> Option[bool]:
+    let id = r.next.get()
+    r.next.set(id + 1)
+    let (tx, rx) = thread.channel[Option[bool]]()
+    r.pending.update(fn(p: inout dict[int, thread.Sender[Option[bool]]]): await_answer(p, id, tx))
+    var all = [("id", ui.number(id)), ("what", ui.text(what))]
+    all.extend(fields)
+    r.publish_transient(message("approval", all))
+    let waiting = r
+    let timer = expire(waiting, id)
+    let ok = await rx.recv()
+    r.publish_transient(message("approval_closed", [("id", ui.number(id)), ("ok", ok.map(fn(b): ui.flag(b)).unwrap_or(json.Value.Null))]))
+    return ok
+
+async fn answer(r: Remote, s: ws.Socket, id: str, offer: str):
+    var opt = webrtc.options()
+    opt.stun = r.stun
+    match await webrtc.answer(offer, opt):
+        Err(_) => pass
+        Ok(peer) =>
+            let kept = peer
+            r.change(id, fn(p): Phone(id=p.id, hello=p.hello, peer=Some(kept), channel=None))
+            let sdp = json.obj([("type", ui.text("answer")), ("sdp", ui.text(peer.sdp))])
+            if not s.send(relay_message(id, ui.event("answer", [("sdp", sdp)]))):
+                await peer.close()
+                return
+            while true:
+                match await peer.next():
+                    None => break
+                    Some(webrtc.Event.Opened(channel, _)) => r.change(id, fn(p): on_channel(p, Some(channel)))
+                    Some(webrtc.Event.Text(_, text)) =>
+                        if r.from_phone(s, id, text):
+                            s.close(1000, "paired")
+                    Some(webrtc.Event.ChannelClosed(_)) => r.change(id, fn(p): on_channel(p, None))
+                    Some(_) => pass
+            r.change(id, fn(p): on_channel(p, None))
+
+async fn deliver(r: Remote, rx: owned thread.Receiver[(str, str)]):
+    while not r.stopped.get():
+        let (id, text) = await rx.recv()
+        for p in r.phones.get().filter(fn(p): p.id == id):
+            var sent = false
+            match (p.peer, p.channel):
+                (Some(peer), Some(channel)) => sent = (await peer.send_text(channel, text)).is_ok()
+                _ => pass
+            if not sent:
+                match r.socket.get():
+                    Some(s) => sent = r.seal_to(s, id, text)
+                    None => pass
+
+async fn talk(r: Remote, s: ws.Socket):
+    r.socket.set(Some(s))
+    r.refused.set("")
+    r.note()
+    let joined = s.send(ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(room_for(r.token.get()))), ("role", ui.text("agent"))]))))
+    while not r.stopped.get():
+        match await s.recv():
+            None => break
+            Some(ws.Message.Binary(_)) => pass
+            Some(ws.Message.Text(raw)) =>
+                let v = json.parse(raw).unwrap_or(json.Value.Null)
+                match ui.text_at(v, "t"):
+                    "peer" => r.phones.update(fn(all: inout list[Phone]): all.push(Phone(id=ui.text_at(v, "id"), hello=false, peer=None, channel=None)))
+                    "left" => r.drop_phone(ui.text_at(v, "id"))
+                    "error" => r.status.set("relay: " + ui.text_at(v, "error"))
+                    "msg" =>
+                        let from = ui.text_at(v, "from")
+                        let data = json.get(v, "data").unwrap_or(json.Value.Null)
+                        if ui.text_at(data, "kind") == "offer":
+                            let answering = r.begin_answer(s, from, ui.text_at(json.get(data, "sdp").unwrap_or(json.Value.Null), "sdp"))
+                        elif ui.text_at(data, "kind") == "enc":
+                            match decrypt(r.token.get(), ui.text_at(data, "v")):
+                                Some(text) =>
+                                    if r.from_phone(s, from, text):
+                                        break
+                                None => pass
+                    _ => pass
+    r.socket.set(None)
+    s.close(1000, "")
+    for p in r.phones.get():
+        r.drop_phone(p.id)
+
+async fn session(r: Remote):
+    var wait = 1000
+    while not r.stopped.get():
+        let token = r.token.get()
+        let talker = r
+        let url = r.base.replace("https://", "wss://").replace("http://", "ws://") + "/ws"
+        match await fetch.websocket(fetch.request("GET", url), ws.options(), fn(s): talk(talker, s)):
+            Err(e) =>
+                r.refused.set(e.text())
+                r.status.set(f"relay unreachable ({e.text()}); retrying")
+                await task.sleep_ms(wait)
+                wait = wait * 2 if wait < 16000 else 30000
+            Ok(_) =>
+                wait = 1000
+                if r.token.get() != token:
+                    r.status.set("paired; waiting for the phone to reconnect")
+                    continue
+                r.status.set("relay connection lost; reconnecting")
+                await task.sleep_ms(1000)
+
+async fn start(relay: str, stun: list[str], lines: thread.Sender[terminal.Input], cancel: owned fn()) -> Result[Remote, str]:
+    let base = config.base_url(relay)
+    if not base.starts_with("https://") and not base.starts_with("http://"):
+        return Err("rc_relay must be an http(s) URL, e.g. https://rc.example.com")
+    let token = crypto.hex(random.secure_bytes(20))
+    let (tx, rx) = thread.channel[(str, str)]()
+    let servers = stun if not stun.is_empty() else ["stun.cloudflare.com:3478", "stun.l.google.com:19302"]
+    let r = Remote(base=base, link=f"{base}/#t={token}", stun=servers, token=rc(token), socket=rc(None), phones=rc([]), backlog=rc([]), queue=rc([]), pending=rc({}), next=rc(1), status=rc("connecting to the relay"), models=rc(""), paired=rc(false), stopped=rc(false), refused=rc(""), outbox=tx, lines=lines, cancel=cancel)
+    let (running, sending) = (r, r)
+    let loop = session(running)
+    let sender = deliver(sending, rx)
+    for i in range(100):
+        if r.socket.get().is_some():
+            return Ok(r)
+        if r.refused.get() != "":
+            break
+        await task.sleep_ms(100)
+    r.stopped.set(true)
+    return Err(f"cannot reach the relay at {base}: {r.refused.get() if r.refused.get() != "" else "no answer within 10 s"}")
+
+fn small(e: json.Value) -> json.Value:
+    match e:
+        json.Value.Obj(fields) =>
+            var out: dict[str, json.Value] = {}
+            for key in fields:
+                match fields[key]:
+                    json.Value.Str(s) =>
+                        if key != "before":
+                            out[key] = ui.text(tools.clip(s, 6000))
+                    other => out[key] = other
+            return json.Value.Obj(out)
+        other => return other
+
+async fn permit(r: Remote, s: terminal.Screen, from_phone: bool, command: str) -> bool:
+    if s.accept_all.get() or s.accepted.get().contains(command):
+        return true
+    if r.count() > 0:
+        let halt = s.halt.get().unwrap_or(stop.fresh())
+        let asked = r
+        halt.on_fire(fn(): asked.abandon())
+        let ok = (await r.ask("run", [("command", ui.text(command))])).unwrap_or(false)
+        halt.done()
+        s.note(f"phone {"allowed" if ok else "denied"} `{command}`")
+        return ok
+    if from_phone:
+        return false
+    return await s.permit(command)
+
+async fn advise(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: bool, q: outbound.Question) -> Option[str]:
+    if r.count() > 0:
+        let who = advisor.chosen(cfg)
+        if who.is_empty():
+            s.failure("no advisor CLI found")
+            return None
+        let ok = await r.ask("advice", [("advisor", ui.text(who[0].label)), ("reason", ui.text(q.reason)), ("text", ui.text(q.text))])
+        if ok != Some(true):
+            return None
+        return await s.send(cfg, q.text)
+    if from_phone:
+        return None
+    return await s.advise(cfg, q)
+
+fn front(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: bool) -> ui.Ui:
+    let (a, b, c, d) = (r, r, r, r)
+    let (one, two) = (s, s)
+    let (settings, other) = (cfg, cfg)
+    let base = terminal.front(s, cfg)
+    let show = base.show
+    let busy = base.busy
+    let last = rc("")
+    return ui.Ui(show=fn(e):
+        show(e)
+        a.publish(json.to_str(small(e)))
+    , busy=fn(what):
+        busy(what)
+        if last.replace(what) != what:
+            b.publish_transient(message("busy", [("what", ui.text(what) if what != "" else json.Value.Null)]))
+    , answer=base.answer, approve=fn(command): permit(c, one, from_phone, command), advise=fn(q): advise(d, two, settings, from_phone, q))
+
+fn qr_file() -> str:
+    return path.join(config.user_dir(), "rc-qr.html")
+
+fn qr_page(link: str) -> Result[str, str]:
+    let code = qr.encode(link, qr.Level.M)?
+    return Ok(f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>agent · remote control</title>
+<style>
+*{{box-sizing:border-box}}
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font:16px/1.5 system-ui,sans-serif;color:#f4f6fb;background:#0b1020;overflow-x:hidden}}
+body::before,body::after{{content:"";position:fixed;width:60vmax;height:60vmax;border-radius:50%;filter:blur(70px);opacity:.7;z-index:-1}}
+body::before{{background:#3b6cff;top:-25vmax;left:-15vmax}}
+body::after{{background:#c0578f;bottom:-30vmax;right:-15vmax}}
+main{{width:min(440px,100%);padding:32px;border-radius:36px;text-align:center;background:linear-gradient(160deg,rgba(255,255,255,.2),rgba(20,26,48,.45));backdrop-filter:blur(28px) saturate(1.5);-webkit-backdrop-filter:blur(28px) saturate(1.5);border:1px solid rgba(255,255,255,.35);box-shadow:inset 0 1px 0 rgba(255,255,255,.6),0 24px 60px rgba(0,0,0,.45);animation:rise .6s cubic-bezier(.2,1.3,.4,1)}}
+h1{{margin:0 0 20px;font-size:22px;font-weight:600}}
+.qr{{background:#fff;padding:18px;border-radius:28px;box-shadow:0 10px 30px rgba(0,0,0,.3)}}
+.qr svg{{display:block;width:100%;height:auto}}
+code{{display:block;margin:20px 0 14px;padding:12px 16px;border-radius:20px;background:rgba(8,12,28,.6);border:1px solid rgba(255,255,255,.16);font-size:13px;word-break:break-all}}
+p{{margin:0;font-size:14px;color:#dfe5f5}}
+@keyframes rise{{from{{opacity:0;transform:translateY(18px) scale(.97)}}}}
+@media (prefers-reduced-motion:reduce){{main{{animation:none}}}}
+@media (prefers-reduced-transparency:reduce){{main{{background:#1a2240;backdrop-filter:none;-webkit-backdrop-filter:none}}code{{background:#0b1020}}}}
+</style>
+</head>
+<body>
+<main>
+<h1>Scan with the phone</h1>
+<div class="qr">{code.to_svg()}</div>
+<code>{link}</code>
+<p>The first phone that opens this link controls the agent until you run <b>/rc stop</b>. This page disappears once a phone is paired.</p>
+</main>
+</body>
+</html>
+""")
+
+fn open_page(link: str) -> Result[str, str]:
+    let file = qr_file()
+    fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+    fs.write_text(file, qr_page(link)?).map_err(fn(e): config.error_text(e))?
+    if os.env("AGENT_RC_NO_BROWSER").is_none():
+        process.run_timeout("rundll32", ["url.dll,FileProtocolHandler", file], 10000).map_err(fn(_): f"cannot open the browser; open {file} yourself")?
+    return Ok(file)

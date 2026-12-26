@@ -1,0 +1,135 @@
+import agent
+import commands
+import config
+import model
+import repl
+import stop
+import terminal
+import ui
+import std.fs
+import std.io
+import std.json
+import std.os
+import std.term
+import std.thread
+
+fn usage() -> str:
+    return """Local coding agent
+
+  agent [--root DIR]                            interactive console
+  agent run TASK [--plan] [--yes] [--json]      run one task (--yes or --accept-all: never ask; --json: events for editors)
+  agent undo [--yes]                            restore files changed by the last task
+  agent check                                   check the model server, prompt size and tool calls
+  agent status [--json]                         is the model server up? exit code 0 = running
+  agent serve [--dry-run] [--force]             start llama-server with the [serve] settings
+  agent config [--user] [--path] [--validate]   edit the repo config, or the one shared by all repos"""
+
+fn quit(message: str, code: int):
+    io.eprint(message)
+    os.exit(code)
+
+fn done(r: Result[str, str]):
+    match r:
+        Ok(text) => print(text)
+        Err(e) => quit(f"error: {terminal.printable(e)}", 1)
+
+fn known_flags(command: str) -> list[str]:
+    match command:
+        "run" => return ["--plan", "--yes", "--accept-all", "--json"]
+        "undo" => return ["--yes"]
+        "status" => return ["--json"]
+        "serve" => return ["--dry-run", "--force"]
+        "config" => return ["--user", "--path", "--validate"]
+        _ => return []
+
+async fn cancel_on_signal(halt: stop.Stop):
+    await os.interrupt()
+    halt.fire()
+
+async fn run_once(cfg: config.Config, root: str, question: str, yes: bool, as_json: bool) -> int:
+    let halt = stop.fresh()
+    let (tx, rx) = thread.channel[terminal.Input]()
+    let tty = not as_json and term.has_keyboard() and term.has_screen()
+    let s = terminal.screen(tx, tty, false)
+    s.accept_all.set(yes)
+    s.begin(halt)
+    s.resume()
+    let ticking = s.ticks()
+    let stopper = halt
+    let watching = cancel_on_signal(stopper)
+    let screen = s
+    let front = commands.json_front(yes) if as_json else terminal.front(screen, cfg)
+    let finished = await agent.ask(cfg, root, [], question, front, halt)
+    s.end()
+    s.pause()
+    s.keyboard_off()
+    var name = "cancelled"
+    var code = 130
+    match finished.outcome:
+        agent.Outcome.Done(_) =>
+            name = "done"
+            code = 0
+        agent.Outcome.Failed(_) =>
+            name = "failed"
+            code = 1
+        agent.Outcome.Cancelled => pass
+    if as_json:
+        commands.emit(ui.event("exit", [("session", ui.number(finished.session)), ("outcome", ui.text(name))]))
+    return code
+
+async fn main():
+    var words: list[str] = []
+    var flags: list[str] = []
+    var start = "."
+    let args = os.args()
+    var i = 0
+    while i < args.len():
+        if args[i] == "--root" and i + 1 < args.len():
+            i += 1
+            start = args[i]
+        elif args[i].starts_with("--root="):
+            start = args[i].slice(7, args[i].len())
+        elif args[i].starts_with("--"):
+            flags.push(args[i])
+        else:
+            words.push(args[i])
+        i += 1
+    let command = words[0] if not words.is_empty() else ""
+    if flags.contains("--help"):
+        print(usage())
+        return
+    let extra = flags.filter(fn(f): not known_flags(command).contains(f))
+    if not extra.is_empty() or words.len() > (2 if command == "run" else 1) or not ["", "run", "undo", "check", "status", "serve", "config"].contains(command) or command == "run" and words.len() < 2:
+        quit(usage(), 2)
+    if not fs.is_dir(start):
+        quit(f"error: {start} is not a folder", 2)
+    let root = config.find_root(fs.real_path(start).unwrap_or(start))
+    if command == "config" and not flags.contains("--validate"):
+        if flags.contains("--path"):
+            done(commands.config_file(root, flags.contains("--user")))
+        else:
+            done(await commands.edit_config(root, flags.contains("--user")))
+        return
+    match config.load(root):
+        Err(e) => quit(f"error: {e}", 1)
+        Ok(loaded) =>
+            var cfg = loaded
+            match command:
+                "config" => print("config OK")
+                "undo" => done(commands.undo(cfg, root, flags.contains("--yes")))
+                "check" => done((await commands.check(cfg, root)).map(fn(_): "OK"))
+                "serve" => done((await commands.serve(cfg, flags.contains("--dry-run"), flags.contains("--force"))).map(fn(_): ""))
+                "status" =>
+                    if not await commands.status(cfg, flags.contains("--json")):
+                        os.exit(1)
+                "run" =>
+                    cfg.plan = cfg.plan or flags.contains("--plan")
+                    let yes = cfg.accept_all or flags.contains("--yes") or flags.contains("--accept-all")
+                    let probe = cfg
+                    match await model.wait_ready(probe, 5000):
+                        Err(e) => quit(f"error: {e}", 1)
+                        Ok(_) => pass
+                    os.exit(await run_once(cfg, root, words[1], yes, flags.contains("--json")))
+                _ =>
+                    await repl.run(cfg, root)
+                    os.exit(0)

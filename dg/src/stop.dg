@@ -1,0 +1,22 @@
+struct Stop:
+    hit: Rc[bool]
+    hook: Rc[Option[fn()]]
+
+fn fresh() -> Stop:
+    return Stop(hit=rc(false), hook=rc(None))
+
+impl Stop:
+    fn is_hit(self) -> bool:
+        return self.hit.get()
+
+    fn fire(self):
+        self.hit.set(true)
+        match self.hook.get():
+            Some(run) => run()
+            None => pass
+
+    fn on_fire(self, run: owned fn()):
+        self.hook.set(Some(run))
+
+    fn done(self):
+        self.hook.set(None)

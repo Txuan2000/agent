@@ -1,0 +1,51 @@
+import config
+import tools
+import std.fs
+import std.path
+
+fn file_of(root: str) -> str:
+    return path.join(path.join(root, ".agent"), "lessons.md")
+
+fn load(root: str) -> list[str]:
+    var out: list[str] = []
+    for line in fs.read_text(file_of(root)).unwrap_or("").lines():
+        match line.trim().strip_prefix("- "):
+            Some(lesson) =>
+                if lesson.trim() != "":
+                    out.push(tools.cut(lesson.trim(), 400))
+            None => pass
+    return out
+
+fn words(s: str) -> list[str]:
+    var out: list[str] = []
+    var word = ""
+    var size = 0
+    for c in (s.to_lower() + " ").chars():
+        if c.is_alpha() or c.is_digit():
+            word += f"{c}"
+            size += 1
+        else:
+            if size >= 4 and not out.contains(word):
+                out.push(word)
+            word = ""
+            size = 0
+    return out
+
+fn relevant(lessons: list[str], task: str) -> list[str]:
+    let each = lessons.map(fn(l): words(l))
+    let want = words(task).filter(fn(w): each.len() < 3 or each.filter(fn(ws): ws.contains(w)).len() * 2 <= each.len())
+    var scored: list[(int, int)] = []
+    for i in range(each.len()):
+        let shared = want.filter(fn(w): each[i].contains(w)).len()
+        if shared >= 2:
+            scored.push((0 - shared, i))
+    scored.sort_by(fn(a, b): (a.0 - b.0) * 100000 + a.1 - b.1)
+    return tools.first(scored, 3).map(fn(s): lessons[s.1])
+
+fn append(root: str, lesson: str, task: str) -> Result[(), str]:
+    let file = file_of(root)
+    fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+    let old = fs.read_text(file).unwrap_or("# Lessons from reviewed fixes (one per line; edit freely)\n\n")
+    let gap = "" if old == "" or old.ends_with("\n") else "\n"
+    let source = tools.cut(task.split("\n")[0], 80)
+    return fs.write_text(file, f"{old}{gap}- {lesson.replace("\n", " ").trim()} (from: {source})\n").map_err(fn(e): config.error_text(e))

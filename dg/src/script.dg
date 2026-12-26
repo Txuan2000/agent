@@ -1,0 +1,236 @@
+enum Arg:
+    Text(str)
+    Number(int)
+
+struct Step:
+    name: str
+    args: list[Arg]
+    line: int
+
+struct Parsed:
+    value: str
+    next: int
+
+fn is_word(c: char) -> bool:
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_'
+
+fn is_digit(c: char) -> bool:
+    return c >= '0' and c <= '9'
+
+fn is_space(c: char) -> bool:
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r'
+
+fn char_at(cs: list[char], i: int) -> char:
+    if i >= 0 and i < cs.len():
+        return cs[i]
+    return '\0'
+
+fn starts(cs: list[char], at: int, word: list[char]) -> bool:
+    requires at >= 0 and at <= cs.len()
+    ensures not result or at + word.len() <= cs.len()
+    if word.len() > cs.len() - at:
+        return false
+    for i in range(word.len()):
+        if cs[at + i] != word[i]:
+            return false
+    return true
+
+fn find_from(cs: list[char], at: int, word: list[char]) -> int:
+    requires at >= 0 and at <= cs.len() and word.len() > 0
+    ensures result == -1 or (result >= at and result <= cs.len() - word.len())
+    var i = at
+    while i <= cs.len() - word.len():
+        invariant i >= at and i <= cs.len()
+        if starts(cs, i, word):
+            return i
+        i += 1
+    return -1
+
+fn skip_while(cs: list[char], at: int, wanted: fn(char) -> bool) -> int:
+    requires at >= 0 and at <= cs.len()
+    ensures result >= at and result <= cs.len()
+    var i = at
+    while i < cs.len():
+        invariant i >= at and i <= cs.len()
+        if not wanted(cs[i]):
+            break
+        i += 1
+    return i
+
+fn piece(cs: list[char], from: int, to: int) -> str:
+    requires from >= 0 and from <= to and to <= cs.len()
+    var out = ""
+    for i in range(from, to):
+        out += f"{cs[i]}"
+    return out
+
+fn body_of(cs: list[char], from: int, to: int) -> str:
+    requires from >= 0 and from <= to and to <= cs.len()
+    if from + 1 < to and cs[from] == '\r' and cs[from + 1] == '\n':
+        return piece(cs, from + 2, to)
+    if from < to and cs[from] == '\n':
+        return piece(cs, from + 1, to)
+    return piece(cs, from, to)
+
+fn ends_raw(cs: list[char], quote: int) -> bool:
+    requires quote >= 0 and quote < cs.len()
+    let blank = fn(c: char): c == ' ' or c == '\t'
+    let after = skip_while(cs, quote + 1, blank)
+    if char_at(cs, after) == ',':
+        let next = char_at(cs, skip_while(cs, after + 1, fn(c): is_space(c)))
+        return next == '"' or next == '\'' or next == 'r' or next == '-' or is_digit(next)
+    if char_at(cs, after) == ')':
+        let end = skip_while(cs, after + 1, blank)
+        return end == cs.len() or cs[end] == '\n' or cs[end] == '\r' or cs[end] == '#'
+    return false
+
+fn raw_text(cs: list[char], quote: int) -> Result[Parsed, str]:
+    requires quote >= 0 and quote < cs.len()
+    if cs[quote] == '#':
+        let open = skip_while(cs, quote, fn(c): c == '#')
+        let hashes = open - quote
+        if char_at(cs, open) != '"':
+            return Err("bad raw string")
+        var close = ['"']
+        for i in range(hashes):
+            invariant close.len() > 0
+            close.push('#')
+        let end = find_from(cs, open + 1, close)
+        if end < 0:
+            return Err("unterminated raw string")
+        return Ok(Parsed(value=body_of(cs, open + 1, end), next=end + close.len()))
+    for i in range(quote + 1, cs.len()):
+        if cs[i] == '"' and ends_raw(cs, i):
+            return Ok(Parsed(value=body_of(cs, quote + 1, i), next=i + 1))
+    return Err("unterminated r\"...\" string; use r\"\"\"...\"\"\"")
+
+fn quoted_text(cs: list[char], quote: int) -> Result[Parsed, str]:
+    requires quote >= 0 and quote < cs.len()
+    var out = ""
+    var i = quote + 1
+    while i < cs.len():
+        invariant i >= quote + 1
+        let c = cs[i]
+        if c == cs[quote]:
+            return Ok(Parsed(value=out, next=i + 1))
+        if c == '\\':
+            i += 1
+            match char_at(cs, i):
+                'n' => out += "\n"
+                't' => out += "\t"
+                'r' => out += "\r"
+                '\0' => return Err("unterminated string")
+                other => out += f"{other}"
+        else:
+            out += f"{c}"
+        i += 1
+    return Err("unterminated string")
+
+fn text_at(cs: list[char], at: int) -> Result[Parsed, str]:
+    requires at >= 0 and at < cs.len()
+    let raw = cs[at] == 'r'
+    let quote = at + 1 if raw else at
+    if quote >= cs.len():
+        return Err("arguments must be strings or integers")
+    for mark in ['"', '\'']:
+        let three = [mark, mark, mark]
+        if starts(cs, quote, three):
+            let end = find_from(cs, quote + 3, three)
+            if end < 0:
+                return Err("unterminated triple-quoted string")
+            return Ok(Parsed(value=body_of(cs, quote + 3, end), next=end + 3))
+    if raw:
+        return raw_text(cs, quote)
+    return quoted_text(cs, quote)
+
+fn skip_name(cs: list[char], at: int) -> int:
+    requires at >= 0 and at <= cs.len()
+    ensures result >= at and result <= cs.len()
+    let end = skip_while(cs, at, fn(c): is_word(c))
+    if end == at or is_digit(cs[at]):
+        return at
+    let equals = skip_while(cs, end, fn(c): c == ' ')
+    if char_at(cs, equals) != '=' or char_at(cs, equals + 1) == '=':
+        return at
+    if equals >= cs.len():
+        return at
+    return skip_while(cs, equals + 1, fn(c): c == ' ')
+
+fn arguments(cs: list[char], start: int) -> Result[(list[Arg], int), str]:
+    requires start >= 0 and start <= cs.len()
+    var args: list[Arg] = []
+    var i = start
+    while i >= 0 and i < cs.len():
+        i = skip_name(cs, skip_while(cs, i, fn(c): is_space(c) or c == ','))
+        if i >= cs.len():
+            break
+        let c = cs[i]
+        if c == ')':
+            return Ok((args, i + 1))
+        let prefixed = (c == 'r' or c == 'f') and (char_at(cs, i + 1) == '"' or char_at(cs, i + 1) == '\'' or (c == 'r' and char_at(cs, i + 1) == '#'))
+        if c == '"' or c == '\'' or prefixed:
+            let got = text_at(cs, i + 1 if c == 'f' else i)?
+            args.push(Text(got.value))
+            i = got.next
+        elif c == '-' or is_digit(c):
+            let end = skip_while(cs, i + 1, fn(d): is_digit(d))
+            args.push(Number(piece(cs, i, end).parse_int().ok_or("bad number")?))
+            i = end
+        else:
+            return Err(f"arguments must be strings or integers, found `{piece(cs, i, i + 20 if i + 20 <= cs.len() else cs.len())}`")
+    return Err("missing `)`")
+
+fn parse(source: str) -> Result[list[Step], str]:
+    let cs = unfenced(source).chars()
+    var steps: list[Step] = []
+    var i = 0
+    var line = 1
+    var counted = 0
+    while i >= 0 and i < cs.len():
+        let c = cs[i]
+        let inside_word = i > 0 and (is_word(cs[i - 1]) or cs[i - 1] == '.')
+        if c == '#':
+            i = skip_while(cs, i, fn(d): d != '\n')
+        elif c == '"' or c == '\'' or (c == 'r' and not inside_word and (char_at(cs, i + 1) == '"' or char_at(cs, i + 1) == '#')):
+            i = text_at(cs, i)?.next
+        elif not inside_word and (starts(cs, i, "repo.".chars()) or starts(cs, i, "edit.".chars())):
+            let end = skip_while(cs, i + 5, fn(d): is_word(d))
+            let open = skip_while(cs, end, fn(d): d == ' ')
+            if end == i + 5 or char_at(cs, open) != '(':
+                i = end
+                continue
+            for k in range(counted, i):
+                if cs[k] == '\n':
+                    line += 1
+            counted = i
+            let name = piece(cs, i, end)
+            let (args, next) = arguments(cs, open + 1).map_err(fn(e): f"line {line}: {name}: {e}")?
+            steps.push(Step(name=name, args=args, line=line))
+            i = next
+        else:
+            i += 1
+    return Ok(steps)
+
+fn unfenced(source: str) -> str:
+    let parts = source.split("```")
+    if parts.len() < 2:
+        return source
+    let body = parts[1]
+    match body.find("\n"):
+        Some(at) => return body.slice(at + 1, body.len())
+        None => return ""
+
+impl Step:
+    fn text(self, i: int, what: str) -> Result[str, str]:
+        if i < 0 or i >= self.args.len():
+            return Err(f"{self.name} needs `{what}` (argument {i + 1})")
+        match self.args[i]:
+            Text(t) => return Ok(t)
+            Number(n) => return Ok(f"{n}")
+
+    fn number(self, i: int, other: int) -> int:
+        if i < 0 or i >= self.args.len():
+            return other
+        match self.args[i]:
+            Text(t) => return t.trim().parse_int().unwrap_or(other)
+            Number(n) => return n

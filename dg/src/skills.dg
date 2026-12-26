@@ -1,0 +1,87 @@
+import tools
+import std.fs
+import std.os
+import std.path
+
+struct Skill:
+    name: str
+    description: str
+    body: str
+    dir: str
+
+fn frontmatter(raw: str) -> (str, str):
+    let text = raw.replace("\r\n", "\n").strip_prefix("\u{feff}").unwrap_or(raw.replace("\r\n", "\n"))
+    match text.strip_prefix("---\n"):
+        None => return ("", text)
+        Some(rest) =>
+            match ("\n" + rest).find("\n---"):
+                None => return ("", text)
+                Some(end) =>
+                    let after = rest.slice(end + 3 if end + 3 < rest.len() else rest.len(), rest.len())
+                    match after.find("\n"):
+                        None => return (rest.slice(0, end), "")
+                        Some(at) => return (rest.slice(0, end), after.slice(at + 1, after.len()))
+
+fn field(meta: str, key: str) -> str:
+    let lines = meta.lines()
+    for i in range(lines.len()):
+        match lines[i].strip_prefix(key + ":"):
+            None => continue
+            Some(v) =>
+                let value = v.trim()
+                if not [">", "|", ">-", "|-"].contains(value):
+                    for q in ["\"", "'"]:
+                        if value.len() >= 2 and value.starts_with(q) and value.ends_with(q):
+                            return value.slice(1, value.len() - 1)
+                    return value
+                var block: list[str] = []
+                for line in lines.slice(i + 1, lines.len()):
+                    if line.trim() == "":
+                        continue
+                    if not line.starts_with(" ") and not line.starts_with("\t"):
+                        break
+                    block.push(line.trim())
+                return block.join(" ")
+    return ""
+
+fn load(file: str, other_name: str) -> Option[Skill]:
+    match fs.read_text(file):
+        Err(_) => return None
+        Ok(text) =>
+            let (meta, rest) = frontmatter(text)
+            let body = rest.trim()
+            let name = field(meta, "name")
+            let about = field(meta, "description")
+            let title = body.split("\n")[0].replace("#", "").trim()
+            return Some(Skill(name=name if name != "" else other_name, description=about if about != "" else title, body=body, dir=path.parent(file)))
+
+fn discover(root: str) -> list[Skill]:
+    var out: list[Skill] = []
+    for base in [root, os.env("USERPROFILE").unwrap_or("")]:
+        if base == "":
+            continue
+        let home = path.join(base, ".claude")
+        var found: list[Skill] = []
+        for name in fs.list_dir(path.join(home, "skills")).unwrap_or([]):
+            match load(path.join(path.join(path.join(home, "skills"), name), "SKILL.md"), name):
+                Some(s) => found.push(s)
+                None => pass
+        for name in fs.list_dir(path.join(home, "commands")).unwrap_or([]):
+            match name.strip_suffix(".md"):
+                None => pass
+                Some(stem) =>
+                    match load(path.join(path.join(home, "commands"), name), stem):
+                        Some(s) => found.push(s)
+                        None => pass
+        for s in found:
+            if not out.any(fn(o): o.name == s.name):
+                out.push(s)
+    return out
+
+fn task(skill: Skill, args: str) -> Result[str, str]:
+    if skill.body.len() > 12000:
+        return Err(f"skill {skill.name} is {skill.body.len()} bytes; at most 12000 fit in the model's context")
+    var body = skill.body.replace("$ARGUMENTS", args)
+    if not skill.body.contains("$ARGUMENTS") and args != "":
+        body += f"\n\nARGUMENTS: {args}"
+    return Ok(f"Base directory for this skill: {tools.slashes(skill.dir)}\n\n{body}")

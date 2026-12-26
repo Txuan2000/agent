@@ -1,0 +1,511 @@
+import advisor
+import config
+import context
+import edit
+import git
+import lessons
+import model
+import outbound
+import project
+import prompt
+import reader
+import retrieve
+import script
+import search
+import shell
+import stop
+import store
+import tools
+import ui
+import std.diff
+import std.json
+import std.task
+
+enum Outcome:
+    Done(str)
+    Failed(str)
+    Cancelled
+
+struct Finished:
+    session: int
+    outcome: Outcome
+    msgs: list[model.Message]
+
+struct Applied:
+    file: str
+    patch: str
+
+struct Output:
+    ok: bool
+    text: str
+    applied: list[Applied]
+
+struct Progress:
+    inspected: bool
+    implemented: bool
+    verified: bool
+
+struct Failures:
+    errors: list[str]
+    patches: list[str]
+
+struct Job:
+    cfg: config.Config
+    root: str
+    verify: str
+    screen: ui.Ui
+    halt: stop.Stop
+    log: store.Log
+    msgs: Rc[list[model.Message]]
+
+fn fine(text: str) -> Output:
+    return Output(ok=true, text=text, applied=[])
+
+fn wrong(text: str) -> Output:
+    return Output(ok=false, text=text, applied=[])
+
+fn output_of(r: Result[str, str]) -> Output:
+    match r:
+        Ok(text) => return fine(text)
+        Err(e) => return wrong(e)
+
+fn row(done: bool, label: str) -> str:
+    return f"[{"x" if done else " "}] {label}"
+
+impl Progress:
+    fn steps(self, has_edits: bool, has_verify: bool) -> list[str]:
+        return [
+            row(self.inspected, "Inspect relevant files"),
+            row(self.implemented, "Implement requested changes") if has_edits else "[-] Implement requested changes (no edits yet)",
+            row(self.verified, "Run configured verification") if has_edits and has_verify else "[-] Run configured verification (not needed/configured)",
+        ]
+
+impl Job:
+    fn emit(self, kind: str, fields: list[(str, json.Value)]):
+        let e = ui.event(kind, fields)
+        store.log(self.log, kind, e)
+        let show = self.screen.show
+        show(e)
+
+    fn busy(self, what: str):
+        let show = self.screen.busy
+        show(what)
+
+    fn say(self, role: str, content: str):
+        self.msgs.update(fn(v: inout list[model.Message]): v.push(model.Message(role=role, content=content)))
+
+    fn think(self, msgs: list[model.Message], style: model.Style, phase: str) -> task.Task[Result[model.Reply, str]]:
+        return think(self, msgs, style, phase)
+
+    fn act(self, call: tools.Call) -> task.Task[Output]:
+        return act(self, call)
+
+    fn command(self, line: str) -> task.Task[Output]:
+        return run_command(self, line)
+
+    fn consult(self, question: str, reason: str) -> task.Task[Option[str]]:
+        return consult(self, question, reason)
+
+    fn compact(self, question: str, changed: list[str], used: int) -> task.Task[Result[(), str]]:
+        return compact(self, question, changed, used)
+
+    fn prepare(self, question: str) -> task.Task[Result[bool, str]]:
+        return prepare(self, question)
+
+    fn retrieve(self) -> task.Task[Result[(), str]]:
+        return retrieve_files(self)
+
+    fn check(self) -> task.Task[Result[shell.Ran, str]]:
+        return shell.run(self.cfg, self.root, self.verify, self.halt)
+
+    fn allowed(self, command: str) -> task.Task[bool]:
+        return allowed(self, command)
+
+    fn work(self, question: str) -> task.Task[Result[str, str]]:
+        return work(self, question)
+
+async fn allowed(job: Job, command: str) -> bool:
+    if job.cfg.accept_all or shell.is_allowed(command, job.cfg.allow):
+        return true
+    if command == job.verify and not job.cfg.verify_asks:
+        return true
+    let ask = job.screen.approve
+    return await ask(command)
+
+async fn think(job: Job, msgs: list[model.Message], style: model.Style, phase: str) -> Result[model.Reply, str]:
+    job.busy("Thinking")
+    let answer = job.screen.answer
+    let busy = job.screen.busy
+    let acting = phase == "act"
+    let on_text = fn(all: str):
+        let summary = tools.partial_summary(all) if acting else ""
+        if summary != "":
+            answer(summary)
+    let watcher = model.Watcher(text=on_text, reasoning=fn(_: str): busy("Reasoning"))
+    let got = await model.chat(job.cfg, msgs, style, job.halt, watcher)
+    job.busy("")
+    let reply = got?
+    job.emit("llm", [("phase", ui.text(phase)), ("timings", reply.timings.to_json())])
+    return Ok(reply)
+
+fn show_change(job: Job, change: edit.Change, name: str) -> Applied:
+    let patch = diff.unified(change.before.unwrap_or(""), change.after, name, name, 2)
+    job.emit("edited", [("path", ui.text(name)), ("diff", ui.text(patch)), ("before", ui.optional(change.before))])
+    return Applied(file=name, patch=patch)
+
+fn save(job: Job, wanted: str, old: str, new: str) -> Output:
+    match edit.plan(job.root, wanted, old, new):
+        Err(e) => return wrong(e)
+        Ok(change) =>
+            match edit.write_logged(job.log, change):
+                Err(e) => return wrong(e)
+                Ok(_) =>
+                    let applied = show_change(job, change, tools.inside(job.root, change.file).unwrap_or(wanted))
+                    let text = f"created {applied.file}" if change.before.is_none() else f"edited {applied.file}\n{tools.shorten(applied.patch, 1500)}"
+                    return Output(ok=true, text=text, applied=[applied])
+
+fn look(job: Job, call: tools.Call) -> Result[str, str]:
+    match call:
+        tools.Call.Search(pattern, glob, files_only) => return search.search(job.root, pattern, glob, files_only)
+        tools.Call.ReadFile(file, start, end) => return tools.show_file(tools.resolve_read(job.cfg, job.root, file)?, file, start, end)
+        tools.Call.GitStatus => return git.status(job.root)
+        tools.Call.GitDiff(file) => return git.diff(job.root, file)
+        tools.Call.Done(summary) => return Ok(summary)
+        _ => return Err("not a lookup")
+
+fn step_call(s: script.Step) -> Result[tools.Call, str]:
+    let first = s.text(0, "pattern" if s.name == "repo.search" else "path")?
+    match s.name:
+        "repo.read" =>
+            let start = s.number(1, 1)
+            return Ok(tools.Call.ReadFile(first, start, s.number(2, start + tools.window() - 1)))
+        "repo.search" => return Ok(tools.Call.Search(first, s.text(1, "glob").unwrap_or(""), false))
+        "edit.replace" => return Ok(tools.Call.Edit(first, s.text(1, "old_text")?, s.text(2, "new_text")?))
+        "edit.delete" => return Ok(tools.Call.Edit(first, s.text(1, "old_text")?, ""))
+        "edit.create" => return Ok(tools.Call.Edit(first, "", s.text(1, "text")?))
+        "edit.insert_after" =>
+            let anchor = edit.without_edge_newlines(s.text(1, "anchor")?)
+            return Ok(tools.Call.Edit(first, anchor, anchor + "\n" + edit.without_edge_newlines(s.text(2, "text")?)))
+        "edit.insert_before" =>
+            let anchor = edit.without_edge_newlines(s.text(1, "anchor")?)
+            return Ok(tools.Call.Edit(first, anchor, edit.without_edge_newlines(s.text(2, "text")?) + "\n" + anchor))
+        other => return Err(f"unknown call {other}; use repo.read(path, start, end), repo.search(pattern, glob), edit.replace/insert_after/insert_before/create/delete")
+
+fn run_step(job: Job, s: script.Step) -> Output:
+    match step_call(s):
+        Err(e) => return wrong(e)
+        Ok(tools.Call.Edit(file, old, new)) =>
+            if old == "" and s.name != "edit.create":
+                return wrong(f"{s.name} needs text that is in the file")
+            return save(job, file, old, new)
+        Ok(call) => return output_of(look(job, call))
+
+fn run_script(job: Job, source: str) -> Output:
+    match script.parse(source):
+        Err(e) => return wrong(f"cannot parse the script: {e}")
+        Ok(steps) =>
+            if steps.is_empty():
+                return wrong("no repo.* or edit.* calls found in the script")
+            if steps.len() > 12:
+                return wrong(f"{steps.len()} calls in one block; use at most 12")
+            var out = fine("")
+            for i in range(steps.len()):
+                let got = run_step(job, steps[i])
+                out.text += f"[{i + 1}] {steps[i].name} (line {steps[i].line}):\n"
+                out.applied.extend(got.applied)
+                if not got.ok:
+                    out.ok = false
+                    out.text += f"ERROR: {got.text}\n"
+                    if i + 1 < steps.len():
+                        out.text += f"Calls {i + 2}..{steps.len()} did not run. Calls before {i + 1} were applied; fix the failed call and send only the remaining ones.\n"
+                    break
+                out.text += got.text + ("" if got.text.ends_with("\n") else "\n")
+            out.text = tools.clip(out.text, tools.max_output() * 2)
+            return out
+
+async fn run_command(job: Job, command: str) -> Output:
+    job.busy(f"Running {command}")
+    let ran = await shell.run(job.cfg, job.root, command, job.halt)
+    job.busy("")
+    match ran:
+        Err(e) => return wrong(e)
+        Ok(r) => return Output(ok=r.ok, text=tools.clip(r.text, tools.max_output()), applied=[])
+
+fn plan_read(job: Job, command: str) -> Result[(str, Output), str]:
+    let parts = reader.words(command)?
+    if parts.is_empty():
+        return Err("empty read command")
+    if parts[0] == "rg" or parts[0] == "grep":
+        return Ok(("", fine(reader.look(job.cfg, job.root, parts.slice(1, parts.len()))?)))
+    return Ok((reader.prepare(job.cfg, job.root, parts)?, fine("")))
+
+async fn act(job: Job, call: tools.Call) -> Output:
+    match call:
+        tools.Call.Edit(file, old, new) => return save(job, file, old, new)
+        tools.Call.Code(source) => return run_script(job, source)
+        tools.Call.Read(line) =>
+            match plan_read(job, line):
+                Err(e) => return wrong(e)
+                Ok(found) =>
+                    if found.0 == "":
+                        return found.1
+                    return await job.command(found.0)
+        tools.Call.Run(line) =>
+            if not await job.allowed(line):
+                job.emit("denied", [("call", call_json("run", line))])
+                return wrong("The user denied this command. Choose another approach or call done.")
+            return await job.command(line)
+        other => return output_of(look(job, other))
+
+fn call_json(tool: str, command: str) -> json.Value:
+    return json.obj([("tool", ui.text(tool)), ("args", json.obj([("command", ui.text(command))]))])
+
+fn advice_text(msgs: list[model.Message], question: str, reason: str) -> str:
+    var out = f"I am a small local coding model working on this task:\n{question}\n\nProblem: {reason}.\n"
+    let recent = msgs.filter(fn(m): m.role != "system")
+    let from = recent.len() - 6 if recent.len() > 6 else 0
+    if not recent.is_empty():
+        out += "\nRecent steps (oldest first):\n"
+    for m in recent.slice(from, recent.len()):
+        out += f"--- {"me (tool call)" if m.role == "assistant" else "tool result / user"}:\n{shell.brief(m.content, 1500)}\n"
+    return out + advisor.answer_format()
+
+async fn consult(job: Job, question: str, reason: str) -> Option[str]:
+    if not job.cfg.cloud:
+        return None
+    match outbound.prepare(reason, advice_text(job.msgs.get(), question, reason), outbound.known_secrets(job.root), job.cfg.cloud_mask):
+        Err(e) =>
+            job.emit("advice", [("reason", ui.text(reason)), ("text", json.Value.Null), ("note", ui.text(e))])
+            return None
+        Ok(clean) =>
+            let ask = job.screen.advise
+            let asked = clean
+            let reply = (await ask(asked)).map(fn(r): advisor.compact(clean.unmask(r)))
+            job.emit("advice", [("reason", ui.text(reason)), ("text", ui.optional(reply)), ("note", ui.text("not sent") if reply.is_none() else json.Value.Null)])
+            return reply
+
+async fn compact(job: Job, question: str, changed: list[str], used: int) -> Result[(), str]:
+    var request = job.msgs.get()
+    request.push(model.Message(role="user", content=context.compact_request()))
+    let summary = (await job.think(request, model.summarizing(), "compact"))?
+    let shorter = context.compacted(job.msgs.get(), summary.text, changed, question)
+    job.emit("compacted", [("tokens_before", ui.number(used)), ("summary", ui.text(shorter[1].content))])
+    job.msgs.set(shorter)
+    return Ok(())
+
+async fn retrieve_files(job: Job) -> Result[(), str]:
+    var request = job.msgs.get()
+    request.push(model.Message(role="user", content=prompt.keywords_request()))
+    let reply = (await job.think(request, model.choosing_words(), "keywords"))?
+    let keywords = ui.list_at(json.parse(reply.text).unwrap_or(json.Value.Null), "keywords")
+    let files = retrieve.find(job.root, retrieve.words(keywords))?
+    if not files.is_empty():
+        job.emit("retrieved", [("keywords", ui.texts(keywords)), ("files", ui.texts(files.map(fn(f): f.file)))])
+        job.say("user", retrieve.render(keywords, files))
+    return Ok(())
+
+async fn prepare(job: Job, question: str) -> Result[bool, str]:
+    if job.msgs.get().is_empty():
+        job.say("system", prompt.system(job.cfg, job.root))
+    job.say("user", question)
+    let learned = lessons.relevant(lessons.load(job.root), question)
+    if not learned.is_empty():
+        job.say("user", prompt.lessons_header() + "\n- " + learned.join("\n- "))
+        job.emit("lessons", [("lessons", ui.texts(learned))])
+    let cut_map = job.cfg.retrieval == "auto" and (not job.cfg.repo_map or project.repo_map(job.root, project.map_budget()).contains("more files not shown"))
+    if job.cfg.retrieval == "on" or cut_map:
+        (await job.retrieve())?
+    let planned = job.cfg.plan or (job.cfg.auto_plan and prompt.needs_plan(question))
+    if planned:
+        job.say("user", prompt.plan_request())
+        let plan = (await job.think(job.msgs.get(), model.planning(), "plan"))?
+        job.emit("plan", [("text", ui.text(plan.text))])
+        job.say("assistant", plan.text)
+        let steps = Progress(inspected=false, implemented=false, verified=false).steps(false, job.verify != "")
+        job.emit("progress", [("steps", ui.texts(steps))])
+        job.say("user", prompt.plan_go() + "\n" + checklist(steps))
+    return Ok(planned)
+
+fn checklist(steps: list[str]) -> str:
+    return "Task progress (tracked from completed tool results):\n" + steps.join("\n")
+
+fn stuck_reason(turn: int, limit: int, edited: bool) -> str:
+    requires limit >= 0 and limit <= 1000000
+    if turn > 0 and turn == limit * 2 / 5 and not edited:
+        return f"{turn} of {limit} turns used and no file changed yet"
+    if turn > 0 and turn == limit * 2 / 3:
+        return f"{turn} of {limit} turns used without finishing"
+    return ""
+
+fn failure_note(verify: str, digest: str, first: str, past: Failures) -> str:
+    var note = f"Verification `{verify}` failed:\n{digest}\n"
+    if past.errors.is_empty():
+        return note
+    if not past.patches.is_empty():
+        note += "Changes made since the previous verification attempt (review these before editing; do not repeat an ineffective change):\n"
+        for p in past.patches:
+            note += f"- {p}\n"
+    note += "Earlier attempts failed with:\n"
+    for i in range(past.errors.len()):
+        note += f"{i + 1}. {past.errors[i]}\n"
+    if past.errors.contains(first):
+        note += "The same error came back: your last change did not fix it. Re-read the code around the error and try a different change.\n"
+    return note
+
+fn first_error(digest: str) -> str:
+    for line in digest.lines():
+        if line.trim() != "" and not line.starts_with("exit code"):
+            return line.trim()
+    return ""
+
+fn inspects(call: tools.Call) -> bool:
+    match call:
+        tools.Call.Search(_, _, _) | tools.Call.ReadFile(_, _, _) | tools.Call.Read(_) => return true
+        tools.Call.Code(source) => return source.contains("repo.")
+        _ => return false
+
+fn raw_call(reply: str) -> json.Value:
+    return json.parse(reply).unwrap_or(json.Value.Null)
+
+async fn work(job: Job, question: str) -> Result[str, str]:
+    let cfg = job.cfg
+    job.emit("start", [("task", ui.text(question)), ("root", ui.text(job.root)), ("verify", ui.text(job.verify) if job.verify != "" else json.Value.Null)])
+    let planned = (await job.prepare(question))?
+    let probe = cfg
+    let (limit, compact_at) = context.limits(cfg.context_limit, cfg.compact_at, await model.server_context(probe))
+    var trigger = compact_at
+    var known = 0
+    var counted = 0
+    var changed: list[str] = []
+    var seen: list[tools.Call] = []
+    var progress = Progress(inspected=false, implemented=false, verified=false)
+    var past = Failures(errors=[], patches=[])
+    var advised = false
+    var verify_asked = false
+    for turn in range(cfg.max_turns):
+        let reason = stuck_reason(turn, cfg.max_turns, not changed.is_empty())
+        if reason != "" and not advised:
+            advised = true
+            match await job.consult(question, reason):
+                Some(advice) => job.say("user", f"{prompt.advice_header()}\n{advice}")
+                None => pass
+        let used = context.estimate(job.msgs.get().map(fn(m): m.content.len()), counted, known)
+        if used > trigger and job.msgs.get().len() > context.keep_tail() + 2:
+            (await job.compact(question, changed, used))?
+            counted = 0
+            known = 0
+            seen.clear()
+            let left = context.estimate(job.msgs.get().map(fn(m): m.content.len()), 0, 0)
+            if left > limit:
+                return Err(f"context still too large after compacting (~{left} > {limit} tokens)")
+            trigger = context.next_trigger(left, compact_at, limit)
+        let reply = (await job.think(job.msgs.get(), model.acting(cfg.code_mode), "act"))?
+        job.say("assistant", reply.text)
+        let tokens = reply.timings.tokens()
+        if tokens > 0 and tokens <= 1000000000:
+            known = tokens
+            counted = job.msgs.get().len()
+        match tools.parse(reply.text):
+            Err(e) => job.say("user", f"Invalid tool call ({e}). Reply with exactly one JSON tool call.")
+            Ok(tools.Call.Done(summary)) =>
+                job.emit("tool_call", [("call", raw_call(reply.text))])
+                if changed.is_empty() or job.verify == "":
+                    job.emit("done", [("summary", ui.text(summary))])
+                    return Ok(summary)
+                if cfg.verify_asks and not verify_asked:
+                    verify_asked = true
+                    if not await job.allowed(job.verify):
+                        job.emit("denied", [("call", call_json("run", job.verify))])
+                        job.emit("done", [("summary", ui.text(summary))])
+                        return Ok(summary)
+                job.busy(f"Verifying: {job.verify}")
+                let checked = await job.check()
+                job.busy("")
+                if job.halt.is_hit():
+                    return Err("cancelled")
+                var ran = shell.Ran(ok=false, text="")
+                match checked:
+                    Ok(r) => ran = r
+                    Err(e) => ran.text = e
+                job.emit("verify", [("command", ui.text(job.verify)), ("ok", json.Value.Bool(ran.ok)), ("output", ui.text(tools.clip(ran.text, tools.max_output())))])
+                if ran.ok:
+                    if planned:
+                        progress.verified = true
+                        job.emit("progress", [("steps", ui.texts(progress.steps(true, true)))])
+                    job.emit("done", [("summary", ui.text(summary))])
+                    return Ok(summary)
+                let digest = shell.digest(ran.text, 2500)
+                let first = first_error(digest)
+                var note = failure_note(job.verify, digest, first, past)
+                past.errors.push(first)
+                past.patches = []
+                if past.errors.len() >= cfg.max_verify_attempts:
+                    return Err(f"verification `{job.verify}` still fails after {past.errors.len()} attempts")
+                if past.errors.len() == 2 and not advised:
+                    advised = true
+                    match await job.consult(question, f"verification `{job.verify}` failed twice:\n{digest}"):
+                        Some(advice) => note += f"\n{prompt.advice_header()}\n{advice}\n"
+                        None => pass
+                seen.clear()
+                job.say("user", note + "Fix the errors, then call done again.")
+            Ok(call) =>
+                let name = tools.name_of(call)
+                let repeats = seen.filter(fn(c): c == call).len()
+                seen.push(call)
+                job.emit("tool_call", [("call", raw_call(reply.text))])
+                if repeats > 3:
+                    return Err(f"stuck: made the same {name} call {repeats + 1} times")
+                var out = wrong("Not run: you already made this exact call and nothing changed since, so the result would be the same. Use the earlier result, or make a different call.")
+                if repeats == 0:
+                    out = await job.act(call)
+                if job.halt.is_hit():
+                    return Err("cancelled")
+                let before = progress
+                for a in out.applied:
+                    if not changed.contains(a.file):
+                        changed.push(a.file)
+                    past.patches.push(f"{a.file}\n{tools.shorten(a.patch, 800)}")
+                if out.ok and inspects(call):
+                    progress.inspected = true
+                if not out.applied.is_empty():
+                    progress.implemented = true
+                    progress.verified = false
+                    seen.clear()
+                elif name == "run" and repeats == 0:
+                    seen.clear()
+                    if out.ok and call == tools.Call.Run(job.verify):
+                        progress.verified = true
+                job.emit("tool_result", [("tool", ui.text(name)), ("text", ui.text(out.text)), ("is_error", json.Value.Bool(not out.ok))])
+                var text = f"Result of {name}:\n{out.text}"
+                if repeats > 0 and not advised:
+                    advised = true
+                    match await job.consult(question, f"I keep repeating the same {name} call and am stuck"):
+                        Some(advice) => text += f"\n{prompt.advice_header()}\n{advice}"
+                        None => pass
+                if planned and progress != before:
+                    let steps = progress.steps(not changed.is_empty(), job.verify != "")
+                    job.emit("progress", [("steps", ui.texts(steps))])
+                    text += "\n\n" + checklist(steps)
+                job.say("user", text)
+    return Err(f"turn limit reached ({cfg.max_turns} turns)")
+
+async fn ask(cfg: config.Config, root: str, history: list[model.Message], question: str, screen: ui.Ui, halt: stop.Stop) -> Finished:
+    match store.begin(cfg.db, root, question):
+        Err(e) =>
+            let show = screen.show
+            show(ui.event("failed", [("reason", ui.text(e))]))
+            return Finished(session=0, outcome=Failed(e), msgs=history)
+        Ok(log) =>
+            let job = Job(cfg=cfg, root=root, verify=shell.verify_command(cfg, root), screen=screen, halt=halt, log=log, msgs=rc(history))
+            let result = await job.work(question)
+            var outcome = Cancelled
+            match result:
+                Ok(summary) => outcome = Done(summary)
+                Err(e) =>
+                    if job.halt.is_hit():
+                        job.emit("failed", [("reason", ui.text("cancelled by user"))])
+                    else:
+                        outcome = Failed(e)
+                        job.emit("failed", [("reason", ui.text(e))])
+            job.log.db.close()
+            return Finished(session=job.log.session, outcome=outcome, msgs=job.msgs.get())

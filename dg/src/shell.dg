@@ -1,0 +1,143 @@
+import config
+import stop
+import tools
+import std.bin
+import std.fs
+import std.json
+import std.path
+import std.process
+import std.task
+
+struct Ran:
+    ok: bool
+    text: str
+
+fn has_shell_syntax(command: str) -> bool:
+    for c in command.chars():
+        if c.to_int() < 32 or ";&|`$><(){}\"'\\*?[".contains(f"{c}"):
+            return true
+    return false
+
+fn is_plain_git_option(word: str) -> bool:
+    return ["--oneline", "--stat", "--name-only", "--cached", "--staged"].contains(word) or word.slice(1, word.len()).parse_int().is_some()
+
+fn is_allowed(command: str, allow: list[str]) -> bool:
+    let c = command.trim().strip_suffix("2>&1").unwrap_or(command).trim()
+    if has_shell_syntax(c):
+        return false
+    for entry in allow:
+        if c == entry:
+            return true
+        match c.strip_prefix(entry + " "):
+            None => pass
+            Some(rest) =>
+                let risky = rest.split_whitespace().any(fn(w): w.starts_with("-") and not is_plain_git_option(w))
+                if entry != "" and not (entry.starts_with("git") and risky):
+                    return true
+    return false
+
+fn bash(cfg: config.Config) -> str:
+    let git_bash = "C:\\Program Files\\Git\\bin\\bash.exe"
+    if cfg.bash != "":
+        return cfg.bash
+    return git_bash if fs.exists(git_bash) else "bash"
+
+async fn close_later(child: process.Child):
+    await task.sleep_ms(2000)
+    child.close()
+
+async fn drain(r: process.Reader) -> str:
+    var out: list[u8] = []
+    var dropped = false
+    while true:
+        let part = await r.read(65536)
+        if part.is_empty():
+            break
+        out.extend(part)
+        if out.len() > 4000000:
+            out = out.slice(out.len() - 2000000, out.len())
+            dropped = true
+    return ("[... earlier output dropped ...]\n" if dropped else "") + bin.lossy_text(out)
+
+async fn run(cfg: config.Config, root: str, command: str, halt: stop.Stop) -> Result[Ran, str]:
+    if halt.is_hit():
+        return Err("cancelled")
+    var how = process.launch()
+    how.cwd = root
+    how.stdin = process.Wiring.Nothing
+    match process.start(bash(cfg), ["-c", command], how):
+        Err(process.Error.TimedOut) => return Err("cannot start the command")
+        Err(process.Error.NotFound(m) | process.Error.PermissionDenied(m) | process.Error.Other(m)) => return Err(f"cannot start the command: {m}")
+        Ok(child) =>
+            halt.on_fire(fn(): child.kill())
+            let printed = drain(child.out)
+            let complained = drain(child.err)
+            let code = await child.wait_timeout(cfg.run_timeout_secs * 1000)
+            child.kill()
+            let leftover = child
+            let closing = close_later(leftover)
+            let out = await printed
+            let err = await complained
+            child.close()
+            halt.done()
+            if halt.is_hit():
+                return Err("cancelled")
+            match code:
+                None => return Err(f"command timed out after {cfg.run_timeout_secs}s and was killed")
+                Some(n) =>
+                    let gap = "\n" if out != "" and err != "" and not out.ends_with("\n") else ""
+                    return Ok(Ran(ok=n == 0, text=f"exit code {n}\n" + out + gap + err))
+
+fn brief(text: str, limit: int) -> str:
+    let short = tools.clip(text, limit)
+    if short.len() <= limit + 100:
+        return short
+    return tools.cut(short, limit)
+
+fn mentions(file: str, text: str) -> bool:
+    return fs.read_text(file).unwrap_or("").contains(text)
+
+fn verify_command(cfg: config.Config, root: str) -> str:
+    match cfg.verify:
+        Some(command) => return command.trim()
+        None => pass
+    let has = fn(name: str): fs.exists(path.join(root, name))
+    if has("package.json"):
+        let package = json.parse(fs.read_text(path.join(root, "package.json")).unwrap_or("")).unwrap_or(json.Value.Null)
+        if json.get(package, "scripts").and_then(fn(s): json.get(s, "typecheck")).is_some():
+            return "npm run -s typecheck"
+        if has("tsconfig.json") and has("node_modules/typescript"):
+            return "npx tsc --noEmit"
+    for (marker, command) in [("Cargo.toml", "cargo check --quiet"), ("go.mod", "go vet ./..."), ("pom.xml", "mvn -q compile")]:
+        if has(marker):
+            return command
+    let python = ["pyproject.toml", "setup.py", "requirements.txt"].any(fn(f): fs.exists(path.join(root, f))) or fs.list_dir(root).unwrap_or([]).any(fn(f): f.ends_with(".py"))
+    if python:
+        if has("pytest.ini") or has("conftest.py") or mentions(path.join(root, "pyproject.toml"), "[tool.pytest"):
+            return "python -m pytest -q -x"
+        return "python -m compileall -q -x 'venv|node_modules' ."
+    return ""
+
+fn starts_error(line: str) -> bool:
+    let t = line.trim().to_lower()
+    if t.starts_with("error: could not compile") or t.starts_with("error: test failed"):
+        return false
+    for prefix in ["error[e", "error:", "---- ", "failed ", "failures:", "test result: failed", "fail ", "traceback"]:
+        if t.starts_with(prefix):
+            return true
+    return ["panicked at", "assertionerror", ": error ts", "● "].any(fn(s): t.contains(s))
+
+fn digest(text: str, limit: int) -> str:
+    var kept: list[str] = []
+    var size = 0
+    for line in text.lines():
+        if starts_error(line):
+            size = 14
+        elif line.trim() == "":
+            size = 0
+        if size > 0:
+            kept.push(line)
+            size -= 1
+    if kept.is_empty():
+        return tools.clip(text, limit)
+    return tools.clip(kept.join("\n"), limit)

@@ -1,0 +1,747 @@
+import advisor
+import agent
+import commands
+import config
+import context
+import edit
+import eval
+import git
+import model
+import lessons
+import outbound
+import project
+import reader
+import relay
+import remote
+import repl
+import retrieve
+import review
+import script
+import search
+import server
+import shell
+import skills
+import stop
+import store
+import terminal
+import tools
+import ui
+import std.bin
+import std.fetch
+import std.fs
+import std.http
+import std.json
+import std.path
+import std.process
+import std.task
+import std.thread
+import std.time
+import std.toml
+import std.ws
+
+fn table_of(text: str) -> dict[str, toml.Value]:
+    match toml.parse(text):
+        Ok(toml.Value.Table(t)) => return t
+        _ => panic("bad test table")
+
+@test
+fn dotenv_values():
+    let text = "# KEY=no\nOTHER=1\nexport KEY = \"a #b\"\nPLAIN=x # note\nEMPTY="
+    assert_eq(config.dotenv_value(text, "KEY"), Some("a #b"))
+    assert_eq(config.dotenv_value(text, "PLAIN"), Some("x"))
+    assert_eq(config.dotenv_value(text, "EMPTY"), None)
+
+@test
+fn repo_cannot_redirect_the_user_key():
+    let user = table_of("server = \"https://mine\"\napi_key_env = \"MY_KEY\"")
+    let out = config.overlay(user, table_of("server = \"https://other\"\napi_key_env = \"MY_KEY\""))
+    assert(not out.contains("api_key_env"))
+    assert_eq(toml.get_str(toml.Value.Table(out), "server"), Some("https://other"))
+    assert(config.overlay(user, table_of("max_turns = 3")).contains("api_key_env"))
+    assert_eq(config.overlay({}, table_of("allow = [\"rm\"]\naccept_all = true\nbash = \"evil.exe\"")).len(), 0)
+
+@test
+fn provider_model_and_local_server():
+    let providers = json.parse("{\"providers\":[{\"name\":\"gw\",\"baseUrl\":\"http://h:1/v1/\",\"bearerToken\":\"t\"}],\"models\":[{\"id\":\"coding\",\"provider\":\"gw\"}]}").unwrap_or(json.Value.Null)
+    let remote = config.resolve(table_of("model = \"gw/coding\""), providers).unwrap_or(config.defaults())
+    assert_eq((remote.server, remote.model, remote.api_key, remote.openai), ("http://h:1", "coding", Some("t"), true))
+    let local = config.resolve(table_of("server = \"http://127.0.0.1:8080\"\nprovider = \"llama\"\nmodel = \"\""), providers).unwrap_or(remote)
+    assert_eq((local.server, local.api_key, local.openai), ("http://127.0.0.1:8080", None, false))
+
+@test
+fn loopback_hosts():
+    assert(config.is_loopback("http://localhost:8080") and config.is_loopback("http://[::1]:1/x"))
+    assert(not config.is_loopback("http://127.0.0.1.evil.com") and not config.is_loopback("https://api.example.com"))
+
+fn test_config(server: str, db: str, max_turns: int) -> config.Config:
+    var cfg = config.defaults()
+    cfg.server = server
+    cfg.db = db
+    cfg.max_turns = max_turns
+    return cfg
+
+async fn reply_with(yes: bool) -> bool:
+    return yes
+
+async fn no_advice() -> Option[str]:
+    return None
+
+fn recorder(seen: Rc[list[json.Value]], yes: bool) -> ui.Ui:
+    return ui.Ui(show=fn(e): seen.update(fn(v: inout list[json.Value]): v.push(e)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): reply_with(yes), advise=fn(_): no_advice())
+
+fn job_for(cfg: config.Config, root: str, question: str) -> agent.Job:
+    match store.begin(cfg.db, root, question):
+        Err(e) => panic(e)
+        Ok(log) => return agent.Job(cfg=cfg, root=root, verify="", screen=recorder(rc([]), false), halt=stop.fresh(), log=log, msgs=rc([]))
+
+fn undone(cfg: config.Config, root: str) -> Result[(), str]:
+    return store.restore(commands.last_change(cfg, root)?)
+
+fn kinds(seen: Rc[list[json.Value]]) -> str:
+    return seen.get().map(fn(e): ui.text_at(e, "kind")).join(" ")
+
+fn error_of[T](r: Result[T, str]) -> str:
+    match r:
+        Ok(_) => return ""
+        Err(e) => return e
+
+fn fixture(name: str) -> str:
+    let dir = path.join("build", name)
+    let gone = fs.remove_all(dir)
+    for sub in ["p/.git", "p/src", "p-other"]:
+        assert(fs.create_dir_all(path.join(dir, sub)).is_ok())
+    for file in ["p/.env", "p/.env.example", "p/.git/config", "p/server.PEM", "p/src/a.rs", "p-other/x.txt"]:
+        assert(fs.write_text(path.join(dir, file), "data\n").is_ok())
+    return fs.real_path(path.join(dir, "p")).unwrap_or("")
+
+@test
+fn paths_stay_inside_and_away_from_secrets():
+    let root = fixture("test-paths")
+    for ok in ["src/a.rs", "./src/../src/a.rs", "src\\a.rs", ".env.example", path.join(root, "src/a.rs"), "new/deep/b.rs"]:
+        assert_eq(error_of(tools.resolve(root, ok)), "")
+    for bad in ["../p-other/x.txt", "src/../../p-other/x.txt", "C:/Windows/win.ini", "//localhost/c$/Windows/win.ini", "\\\\?\\C:\\Windows\\win.ini", "gone/../../p-other/x.txt", "new/.env.", "x.pem ", "C:src/a.rs"]:
+        assert(tools.resolve(root, bad).is_err(), bad)
+    for secret in [".env", ".ENV", ".env::$DATA", ".env.", ".git/config", "src/../.git/config", "server.PEM", "new/.env", "new/.git/x", ".git./config"]:
+        assert(tools.resolve(root, secret).is_err(), secret)
+
+@test
+fn read_file_windows():
+    let root = fixture("test-read")
+    var body = ""
+    for i in range(1, 251):
+        body += f"line {i}\n"
+    assert(fs.write_text(path.join(root, "a.txt"), body).is_ok())
+    let first = tools.read_file(root, "a.txt", 1, 200).unwrap_or("")
+    assert(first.contains("    1| line 1\n") and first.contains("  200| line 200\n") and first.contains("continue with start=201"))
+    let tail = tools.read_file(root, "a.txt", 249, 999).unwrap_or("")
+    assert(tail.contains("  250| line 250\n") and not tail.contains("continue"))
+    assert(tools.read_file(root, "a.txt", 300, 400).is_err())
+    assert(fs.write_text(path.join(root, "wide.txt"), ("đ".repeat(1000) + "\n").repeat(5)).is_ok())
+    assert(tools.read_file(root, "wide.txt", 1, 200).unwrap_or("").contains("[lines 1-2 of 5; continue with start=3]"))
+    assert(fs.write_bytes(path.join(root, "b.bin"), [65, 0, 66]).is_ok())
+    assert(tools.read_file(root, "b.bin", 1, 200).is_err())
+
+@test
+fn line_windows():
+    assert_eq((tools.last_line(500, 1, 999), tools.last_line(50, 10, 999), tools.last_line(500, 10, 12)), (200, 50, 12))
+    assert_eq((tools.rows_that_fit([3, 3, 3], 6), tools.rows_that_fit([7], 6), tools.rows_that_fit([], 6)), (2, 0, 0))
+    assert_eq((tools.whole_line(3.9), tools.whole_line(0.5), tools.whole_line(1e30), tools.whole_line(0.0 / 0.0)), (3, 0, 0, 0))
+
+@test
+fn calls_and_partial_summaries():
+    assert(tools.parse("{\"tool\":\"read_file\",\"args\":{\"path\":\"a\",\"start\":null}}").is_ok())
+    for bad in ["", "{}", "{\"tool\":\"run\",\"args\":{}}", "{\"tool\":\"read_file\",\"args\":{\"path\":\"a\",\"start\":1e30}}", "{\"tool\":\"done\",\"args\":{}}"]:
+        assert(tools.parse(bad).is_err(), bad)
+    assert_eq(tools.partial_summary("{\"tool\":\"done\",\"args\":{\"summary\":\"xin ch"), "xin ch")
+    assert_eq(tools.partial_summary("{\"tool\":\"done\",\"args\":{\"summary\":\"xong\"}}"), "xong")
+    assert_eq(tools.partial_summary("{\"args\":{\"summary\":\"xin ch"), "xin ch")
+    assert_eq(tools.partial_summary("{\"tool\":\"done\",\"args\":{\"summary\":\"a\\"), "")
+    assert_eq(tools.partial_summary("{\"tool\":\"read_file\",\"args\":{\"path\":\"a"), "")
+    let first = json.to_str(tools.schema(true))
+    assert(first.find("\"tool\"").unwrap_or(-1) < first.find("\"args\"").unwrap_or(-1))
+
+@test
+fn search_finds_text_but_not_secrets():
+    let root = fixture("test-search")
+    assert(fs.write_text(path.join(root, ".gitignore"), "skipped.txt\n").is_ok())
+    assert(fs.write_text(path.join(root, "skipped.txt"), "data\n").is_ok())
+    assert_eq(search.search(root, "DATA|data", "", false), Ok("src/a.rs:1: data\n"))
+    assert_eq(search.search(root, "data", "", true), Ok("src/a.rs\n"))
+    for glob in [".env", "**/.env", ".git/**", "*.PEM"]:
+        assert(not search.search(root, "data", glob, false).unwrap_or("").contains("data\n"), glob)
+    assert(search.search(root, "data", "*.py", false).unwrap_or("").contains("matches no readable file"))
+    assert(search.search(root, "zebra", "true", false).unwrap_or("").contains("no matches"))
+    assert(search.search(root, "(", "", false).is_err())
+    assert(fs.write_text(path.join(root, "many.txt"), "needle\n".repeat(80)).is_ok())
+    let many = search.search(root, "needle", "", false).unwrap_or("")
+    assert_eq(many.lines().len(), 51)
+    assert(many.contains("after the first 50"))
+
+@test
+fn replacing_text():
+    let text = "fn a():\n    x = 1\n    y = 2\nend\n"
+    assert_eq(edit.replace_in(text, "f", "x = 1", "x = 3"), Ok("fn a():\n    x = 3\n    y = 2\nend\n"))
+    assert_eq(edit.replace_in(text, "f", "  x = 1\n  y = 2", "  x = 5\n    z = 6"), Ok("fn a():\n    x = 5\n      z = 6\nend\n"))
+    assert_eq(edit.replace_in(text, "f", "  x = 1\n  y = 2\n", ""), Ok("fn a():\nend\n"))
+    assert_eq(edit.replace_in("a\r\n  b\r\nc", "f", "a\n b", "q\nr"), Ok("q\r\nr\r\nc"))
+    assert_eq(edit.replace_in("a\r\nb\r\nc", "f", "b\nc", "x\ny"), Ok("a\r\nx\r\ny"))
+    assert(error_of(edit.replace_in("let x: int = 1", "f", "let x", "let x: int = 2")).contains("part of line 1"))
+    for bad in ["nothing", "\n \n", "= "]:
+        assert(edit.replace_in(text, "f", bad, "q").is_err(), bad)
+    assert_eq(edit.find_block(["a", "b", "a", "b"], ["a", "b"]), (2, 0))
+    assert_eq(edit.find_block(["a"], ["a", "b"]), (0, 0))
+
+@test
+async fn edit_then_undo():
+    let root = fixture("test-undo")
+    let cfg = test_config("", "build/test-undo/agent.db", 1)
+    let original = "\u{feff}one\r\ntwo\n"
+    assert(fs.write_text(path.join(root, "a.txt"), original).is_ok())
+    let job = job_for(cfg, root, "my task token=abcdef123456")
+    for (file, old, new) in [("a.txt", "one", "1"), ("a.txt", "two", "2"), ("new/b.txt", "", "fresh\n")]:
+        assert((await job.act(tools.Call.Edit(file, old, new))).ok)
+    assert_eq(fs.read_text(path.join(root, "new/b.txt")).unwrap_or(""), "fresh\n")
+    for (file, old, new) in [("a.txt", "", "x"), ("a.txt", "1", "1"), (".env", "data", "x"), ("new/.env", "", "x"), ("../p-other/x.txt", "data", "x")]:
+        assert(not (await job.act(tools.Call.Edit(file, old, new))).ok, file)
+    assert(fs.write_bytes(path.join(root, "latin.txt"), [97, 233, 10]).is_ok())
+    assert(not (await job.act(tools.Call.Edit("latin.txt", "a", "b"))).ok)
+    job.log.db.close()
+    match store.open(cfg.db):
+        Err(e) => panic(e)
+        Ok(db) =>
+            match store.last_change(db, root):
+                Err(e) => panic(e)
+                Ok(change) =>
+                    assert_eq(change.task, "my task token=[REDACTED]")
+                    assert_eq(change.files.len(), 2)
+                    assert(store.restore(change).is_ok())
+            assert(store.last_change(db, "C:/elsewhere").is_err())
+            db.close()
+    assert_eq(fs.read_bytes(path.join(root, "a.txt")).unwrap_or([]), bin.from_text(original))
+    assert(not fs.exists(path.join(root, "new/b.txt")))
+
+@test
+fn secrets_are_redacted():
+    let s = store.redact("API_KEY=abcd1234efgh sk-abcdefghijklmnopqrstuvwx AKIAABCDEFGHIJKLMNOP https://me:pw@host/x")
+    assert_eq(s, "API_KEY=[REDACTED] [REDACTED] [REDACTED] https://[REDACTED]@host/x")
+    assert_eq(store.redact("let token_count = 5;"), "let token_count = 5;")
+
+@test
+fn commands_that_run_without_asking():
+    let allow = ["git diff", "git log", "cargo test", "pwd"]
+    for command in ["git diff", " git diff src/a.rs ", "git log --oneline -5", "cargo test --workspace", "pwd"]:
+        assert(shell.is_allowed(command, allow), command)
+    for command in ["", "git", "git difftool", "rm -rf x", "git diff; rm x", "git diff && rm x", "git diff | sh", "git diff $(rm x)", "git diff `rm x`", "git diff\nrm x", "git diff > a", "git diff --output=a", "git diff --outp a", "git diff --no-index a b", "git diff \"--output=a\"", "git diff {--output=a,}", "git diff \\--output=a", "pwd *", "cargo testing"]:
+        assert(not shell.is_allowed(command, allow), command)
+
+async fn stop_later(halt: stop.Stop, ms: int):
+    await task.sleep_ms(ms)
+    halt.fire()
+
+@test
+async fn runs_commands():
+    var cfg = test_config("", "build/test-run/agent.db", 1)
+    let root = fixture("test-run")
+    let first = cfg
+    let ran = (await shell.run(first, root, "echo out; echo err >&2; ls src; exit 3", stop.fresh())).unwrap_or(shell.Ran(ok=true, text=""))
+    assert_eq((ran.ok, ran.text), (false, "exit code 3\nout\na.rs\nerr\n"))
+    let halt = stop.fresh()
+    let (second, firing) = (cfg, halt)
+    let began = time.now_ms()
+    let stopping = stop_later(firing, 300)
+    let place = fixture("test-run")
+    let here = place
+    assert_eq(error_of(await shell.run(second, here, "sleep 30 & sleep 30", halt)), "cancelled")
+    cfg.run_timeout_secs = 1
+    let (third, there) = (cfg, place)
+    assert(error_of(await shell.run(third, there, "sleep 30 & sleep 30", stop.fresh())).contains("timed out"))
+    assert(time.now_ms() - began < 10000)
+    let job = job_for(cfg, place, "t")
+    assert((await job.act(tools.Call.Run("touch made.txt"))).text.contains("denied"))
+    assert(not fs.exists(path.join(place, "made.txt")))
+    assert((await job.act(tools.Call.Run("pwd"))).ok)
+    assert((await job.act(tools.Call.Read("cat src/a.rs"))).text.contains("data"))
+    assert_eq((await job.act(tools.Call.Read("rg data src"))).text, "[in src/]\na.rs:1: data\n")
+    for bad in ["cat .env", "cat src/a.rs; rm x", "rm x", "cat ../p-other/x.txt", "tail -f src/a.rs", "cat", "rg data .env"]:
+        assert(not (await job.act(tools.Call.Read(bad))).ok, bad)
+    job.log.db.close()
+
+@test
+fn verification():
+    let root = fixture("test-verify")
+    var cfg = test_config("", "", 1)
+    assert_eq(shell.verify_command(cfg, root), "")
+    assert(fs.write_text(path.join(root, "Cargo.toml"), "").is_ok())
+    assert_eq(shell.verify_command(cfg, root), "cargo check --quiet")
+    cfg.verify = Some("")
+    assert_eq(shell.verify_command(cfg, root), "")
+    let digest = shell.digest("error: bad thing\n  at a.rs\n\nnoise\n", 2500)
+    assert(digest.contains("error: bad thing\n  at a.rs") and not digest.contains("noise"))
+
+@test
+fn long_output_keeps_both_ends():
+    var rows: list[str] = []
+    for i in range(1000):
+        rows.push(f"row {i}")
+    let out = tools.clip(rows.join("\n"), 300)
+    assert(out.starts_with("row 0\n") and out.ends_with("row 999") and out.contains("lines omitted") and out.len() < 400)
+    assert(tools.clip("đ".repeat(9000), 300).contains("lines omitted"))
+    assert_eq(tools.head_and_tail([5, 5, 5, 5], 9), (1, 0))
+    assert_eq(tools.cut("đđđ", 4), "đđ…")
+
+@test
+fn context_limits():
+    assert_eq(context.limits(0, 0, 16384), (12348, 9261))
+    assert_eq(context.limits(12348, 9261, 0), (12348, 9261))
+    assert_eq(context.limits(0, 0, 0), (12000, 9000))
+    assert_eq(context.limits(5000, 9000, 0), (5000, 3750))
+    assert_eq(context.limits(0, 0, 100).0, 1000)
+    assert_eq(context.next_trigger(1117, 1000, 4000), 2117)
+    assert_eq(context.next_trigger(1117, 3000, 4000), 3000)
+    assert_eq(context.next_trigger(3500, 3000, 4000), 4000)
+    assert_eq(context.estimate([30, 30, 30], 1, 100), 122)
+
+@test
+fn project_facts():
+    let root = fixture("test-facts")
+    for (file, text) in [
+        ("src/search.rs", "const MAX_LINES: usize = 50;\npub fn search() {}\nimpl<T> Foo {\n    pub(crate) async fn go(&self) {}\n}\n"),
+        ("app.py", "class Shop:\n    def total(self):\n        def inner(): pass\n"),
+        ("a.ts", "export class AppComponent {}\nexport const routes = [];\n  const local = 1;\n"),
+        ("m.go", "func (s *S) Run() {}\ntype S struct{}\n"),
+        ("t.dg", "async fn ask():\n    pass\nstruct Ui:\n"),
+        ("notes.txt", "fn nope() {}\n"),
+        ("AGENTS.md", "Use tabs.\n"),
+        ("Cargo.toml", ""),
+    ]:
+        assert(fs.write_text(path.join(root, file), text).is_ok())
+    let map = project.repo_map(root, 5000)
+    for row in ["src/search.rs: const MAX_LINES, fn search, impl Foo, fn go\n", "app.py: class Shop, def total\n", "a.ts: class AppComponent, const routes\n", "m.go: func Run, type S\n", "t.dg: fn ask, struct Ui\n"]:
+        assert(map.contains(row), row + map)
+    assert(not map.contains("notes.txt") and not map.contains(".env"))
+    assert(project.repo_map(root, 60).contains("more files not shown"))
+    let facts = project.facts(root, false)
+    assert(facts.contains("Rust (cargo)") and facts.contains("Use tabs.") and not facts.contains("Repository map"))
+
+@test
+fn git_hides_secrets():
+    let cleared = process.run("cmd", ["/c", "rmdir", "/s", "/q", "build\\test-git"])
+    let root = fixture("test-git")
+    assert(fs.remove_all(path.join(root, ".git")).is_ok())
+    assert(fs.create_dir_all(path.join(root, "sub dir")).is_ok())
+    assert(fs.write_text(path.join(root, "sub dir/.env.local.x"), "NESTED=before\n").is_ok())
+    for args in [["init", "-q"], ["add", "--all"], ["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"]]:
+        assert_eq(git.git(root, args).unwrap_or(process.Output(code=1, stdout="", stderr="")).code, 0)
+    assert(git.status(root).unwrap_or("").contains("clean"))
+    for file in ["src/a.rs", ".env", "sub dir/.env.local.x", "server.PEM", "mới.txt"]:
+        assert(fs.write_text(path.join(root, file), "SECRETLY after\n").is_ok())
+    let status = git.status(root).unwrap_or("")
+    assert(status.contains(" M src/a.rs") and status.contains("?? mới.txt") and not status.contains(".env") and not status.contains("PEM"), status)
+    let changes = git.diff(root, "").unwrap_or("")
+    assert_eq(changes.count("SECRETLY"), 1)
+    assert(changes.contains("+++ b/src/a.rs"))
+    assert(git.diff(root, "src/a.rs").unwrap_or("").contains("SECRETLY"))
+    assert(git.diff(root, ".env").is_err() and git.diff(root, "../p-other/x.txt").is_err())
+
+@test
+fn deltas():
+    let plain = model.Part(text="hi", reasoning="", timings=None)
+    assert_eq(model.delta("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"), Ok(plain))
+    assert_eq(model.delta("{\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"reasoning_content\":\"hm\"}}]}"), Ok(model.Part(text="", reasoning="hm", timings=None)))
+    let used = model.delta("{\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":30}}").unwrap_or(plain)
+    assert_eq(used.timings.map(fn(t): t.tokens()), Some(150))
+    let timed = model.delta("{\"choices\":[],\"timings\":{\"prompt_n\":10,\"cache_n\":90,\"predicted_n\":7}}").unwrap_or(plain)
+    assert_eq(timed.timings.map(fn(t): t.tokens()), Some(107))
+    assert(model.delta("{\"error\":{\"message\":\"x\"}}").is_err() and model.delta("{").is_err())
+
+@test
+fn parsing_scripts():
+    let source = "```python\n# edit.delete(\"no\", \"no\")\nrepo.read(\"a.rs\", 1, 20)\nedit.replace(path='a.rs', old=r\"\"\"\n  let s = \"x\\n\";\"\"\", new=\"y\\tz\")\nedit.create(\"q.py\", r\"print(\"hi\")\")\n```"
+    match script.parse(source):
+        Err(e) => panic(e)
+        Ok(steps) =>
+            assert_eq(steps.map(fn(s): s.name).join(" "), "repo.read edit.replace edit.create")
+            assert_eq((steps[0].number(1, 0), steps[0].number(2, 0), steps[1].line), (1, 20, 3))
+            assert_eq(steps[1].text(1, "old"), Ok("  let s = \"x\\n\";"))
+            assert_eq(steps[1].text(2, "new"), Ok("y\tz"))
+            assert_eq(steps[2].text(1, "text"), Ok("print(\"hi\")"))
+            assert(steps[2].text(2, "none").is_err())
+    for bad in ["repo.read(", "repo.read(\"a", "repo.read(x)", "edit.create(\"a\", r\"\"\"b)"]:
+        assert(script.parse(bad).is_err(), bad)
+    for none in ["", "myrepo.read(\"a\")", "x = \"repo.read(1)\"", "repo.path"]:
+        assert_eq(script.parse(none).map(fn(l): l.len()), Ok(0))
+
+@test
+async fn code_mode_stops_at_the_first_failure():
+    let root = fixture("test-code")
+    let cfg = test_config("", "build/test-code/agent.db", 1)
+    let job = job_for(cfg, root, "t")
+    let out = await job.act(tools.Call.Code("repo.read(\"src/a.rs\")\nedit.insert_after(\"src/a.rs\", \"data\", \"more\")\nedit.delete(\"src/a.rs\", \"nope\")\nedit.create(\"late.txt\", \"x\")"))
+    assert(not out.ok and out.text.contains("Calls 4..4 did not run"), out.text)
+    assert_eq(out.applied.map(fn(a): a.file), ["src/a.rs"])
+    assert_eq(fs.read_text(path.join(root, "src/a.rs")).unwrap_or(""), "data\nmore\n")
+    assert(not fs.exists(path.join(root, "late.txt")))
+    assert(not (await job.act(tools.Call.Code("repo.read(\".env\")"))).ok)
+    assert(not (await job.act(tools.Call.Code("edit.replace(\"new.txt\", \"\", \"x\")"))).ok)
+    job.log.db.close()
+
+@test
+fn questions_for_the_cloud_are_cleaned():
+    let raw = "key hunter2x in AcmeShop, sk-abcdefghijklmnopqrstuvwx"
+    match outbound.prepare("r", raw, ["hunter2x"], ["acmeshop"]):
+        Err(e) => panic(e)
+        Ok(q) =>
+            assert_eq((q.text, q.redactions), ("key [REDACTED] in TERM_1, [REDACTED]", 2))
+            assert_eq(q.unmask("rename TERM_1"), "rename acmeshop")
+    assert(outbound.prepare("r", "x Zm9vYmFyMTIzNDU2Nzg5MGFiY2RlZkdISg y", [], []).is_err())
+    assert(outbound.prepare("r", "path crates/dg_front/std/very_long_module_name.dg", [], []).is_ok())
+    assert_eq(outbound.env_file_values("A=\"long secret\"\nB=x\n# c\nTOKEN=abcd"), ["long secret", "abcd"])
+    assert(outbound.is_secret_name("MY_API_KEY") and not outbound.is_secret_name("PATH"))
+    assert(agent.advice_text([model.Message(role="assistant", content="call")], "do it", "stuck").contains("CAUSE:"))
+    assert_eq(advisor.compact("CAUSE: bad sign\nSTEPS:\n1. a.py:2: use +\nCONFIDENCE: High"), "Cause: bad sign\nSteps:\n1. a.py:2: use +\nConfidence: high\n")
+    assert(advisor.clean_environment().len() >= 2)
+
+@test
+fn lessons_match_requests():
+    let root = fixture("test-lessons")
+    assert(lessons.append(root, "Discount rules live in shop/price.py", "fix discount").is_ok())
+    assert(lessons.append(root, "Messages are translated in i18n.ts", "translate").is_ok())
+    let all = lessons.load(root)
+    assert_eq(all.len(), 2)
+    assert_eq(lessons.relevant(all, "change the discount rules for shoes"), [all[0]])
+    assert(lessons.relevant(all, "rename a variable").is_empty())
+
+@test
+fn retrieval_finds_files():
+    let root = fixture("test-retrieve")
+    assert(fs.write_text(path.join(root, "src/color_scheme.rs"), "// nothing\nfn default_colors() {}\n").is_ok())
+    let words = retrieve.words(["defaultColors", "the", "ColorScheme"])
+    assert_eq(words, ["colors", "color", "scheme"])
+    let found = retrieve.find(root, words).unwrap_or([])
+    assert_eq(found.map(fn(f): f.file + " " + f.line), ["src/color_scheme.rs 2: fn default_colors() {}"])
+    assert(retrieve.find(root, ["secret"]).unwrap_or([]).is_empty())
+
+@test
+fn review_answers():
+    let root = fixture("test-review")
+    let cfg = test_config("", "build/test-review/agent.db", 1)
+    assert_eq(review.lesson_in("**LGTM**\n\n- LESSON: use `x`"), Some("use x"))
+    assert_eq(review.lesson_in("not LGTM\nLESSON: no"), None)
+    let answer = "Wrong.\nEDIT `src/a.rs`\n<<<<<<< SEARCH\ndata\n=======\nfixed\n>>>>>>> REPLACE\nEDIT n.txt\n<<<<<<< SEARCH\n=======\nnew\n>>>>>>> REPLACE\n"
+    let wanted = review.edits_in(answer)
+    assert_eq(wanted.len(), 2)
+    match review.plan(root, wanted):
+        Err(e) => panic(e)
+        Ok(changes) => assert_eq(review.apply(cfg, root, changes), Ok(["src/a.rs", "n.txt"]))
+    assert_eq(fs.read_text(path.join(root, "src/a.rs")), Ok("fixed\n"))
+    assert(review.plan(root, [review.Wanted(file=".env", search="data", replace="x")]).is_err())
+    assert(review.plan(root, wanted).is_err())
+    let target = review.request(cfg, root, [])
+    assert(target.map(fn(t): t.question.text).unwrap_or("").contains("+fixed"))
+    match undone(cfg, root):
+        Err(e) => panic(e)
+        Ok(_) => assert(not fs.exists(path.join(root, "n.txt")))
+
+@test
+fn skills_in_claude_layout():
+    let root = fixture("test-skills")
+    assert(fs.create_dir_all(path.join(root, ".claude/skills/fix-issue")).is_ok() and fs.create_dir_all(path.join(root, ".claude/commands")).is_ok())
+    assert(fs.write_text(path.join(root, ".claude/skills/fix-issue/SKILL.md"), "---\r\nname: fix-issue\r\ndescription: >\r\n  Fix a\r\n  GitHub issue\r\n---\r\n\r\nFix issue $ARGUMENTS now.\r\n").is_ok())
+    assert(fs.write_text(path.join(root, ".claude/commands/translate.md"), "# Translate messages\nTranslate them.\n").is_ok())
+    let found = skills.discover(root)
+    let fix = found.filter(fn(s): s.name == "fix-issue")[0]
+    assert_eq((fix.description, fix.body), ("Fix a GitHub issue", "Fix issue $ARGUMENTS now."))
+    assert(skills.task(fix, "#42").unwrap_or("").ends_with("Fix issue #42 now."))
+    let translate = found.filter(fn(s): s.name == "translate")[0]
+    assert_eq(translate.description, "Translate messages")
+    assert(skills.task(translate, "src/").unwrap_or("").ends_with("\n\nARGUMENTS: src/"))
+    assert_eq(skills.field("description: 'quoted'\n", "description"), "quoted")
+
+@test
+fn server_settings():
+    var cfg = config.defaults()
+    assert(server.command(cfg).is_err())
+    assert(fs.create_dir_all("build/test-serve").is_ok() and fs.write_text("build/test-serve/m.gguf", "").is_ok())
+    cfg.serve.model = "build/test-serve/m.gguf"
+    cfg.serve.device = "Vulkan1"
+    assert_eq(server.command(cfg).map(fn(a): a.join(" ")), Ok("llama-server -m build/test-serve/m.gguf --port 8080 -c 16384 -np 1 -ngl 99 --jinja --device Vulkan1 -fa on -ctk q8_0 -ctv q8_0 --cache-ram 512 --no-mmap --ctx-checkpoints 4"))
+    assert_eq(server.free_mib("Available devices:\n  Vulkan1: Radeon RX 5500M (4080 MiB, 3445 MiB free)\n", "Vulkan1"), Some(3445))
+    assert_eq(server.free_mib("  Vulkan1: x (1 MiB, 1 MiB free)", "CUDA0"), None)
+    assert_eq((server.port_of("http://h"), server.port_of("http://h:81/x"), server.port_of("http://h:x").is_err()), (Ok(80), Ok(81), true))
+    for template in [commands.repo_template(), commands.user_template()]:
+        assert(config.resolve(table_of(template), json.Value.Null).is_ok())
+        let enabled = template.lines().filter(fn(l): not l.starts_with("# ") or l.contains(" = ")).map(fn(l): l.strip_prefix("# ").unwrap_or(l)).filter(fn(l): not l.starts_with("server") and not l.starts_with("api_key_env") and not l.starts_with("provider"))
+        assert_eq(error_of(config.resolve(table_of(enabled.join("\n")), json.Value.Null)), "")
+    for bad in ["surprise = 1", "allow = \"x\"", "[serve]\nbogus = 1"]:
+        assert(config.resolve(table_of(bad), json.Value.Null).is_err(), bad)
+
+@test
+fn choosing_models_and_commands():
+    let names = ["gw/coding", "gw/coding-large", "Qwen-4B"]
+    assert_eq((repl.pick(names, "2"), repl.pick(names, "gw/coding"), repl.pick(names, "qwen"), repl.pick(names, "coding"), repl.pick(names, "9")), ([1], [0], [2], [0, 1], []))
+    assert_eq(terminal.matching(["/serve", "/skills", "/review"], "/s"), ["/serve", "/skills"])
+    assert(terminal.matching(["/serve"], "/serve force").is_empty() and terminal.matching(["/serve"], "fix").is_empty())
+    assert_eq(terminal.completion(["/serve"], "/se"), "rve")
+
+@test
+fn terminal_text():
+    let (tx, rx) = thread.channel[terminal.Input]()
+    var s = terminal.screen(tx, false, false)
+    s.color = false
+    assert_eq(terminal.printable("a\u{1b}[31mb\u{9b}\nđ"), "a[31mb\nđ")
+    assert_eq((terminal.fit("đđđđ", 10), terminal.fit("đđđđ", 4), terminal.fit("你好吗", 5)), ("đđđđ", "đđđ…", "你好…"))
+    assert_eq(terminal.wrap("abcdef\ng", 4), ["abcd", "ef", "g"])
+    assert_eq(s.block("  a  \n\n", 2, "2"), "  ⎿    a\n")
+    assert_eq(s.block("a\nb\nc", 2, "2"), "  ⎿  a\n     b\n     … +1 lines\n")
+    assert_eq(s.patch("--- f\n+++ f\n@@ -7,2 +7,2 @@\n x\n-y\n+z\n", 10), "  ⎿  Added 1 line, removed 1 line\n         7  x\n         8 -y\n         8 +z\n")
+    assert_eq(terminal.label(agent.call_json("run", "ls")), ("Bash", "ls"))
+    assert_eq(s.footer(""), "")
+    s.edited.set(["a.rs"])
+    assert(s.footer("").contains("without automatic verification"))
+    s.verified.set(Some(true))
+    assert(s.footer("").starts_with("✓ changed a.rs"))
+    assert(s.footer("stuck: x").contains("a.rs stay changed") and s.footer("stuck: x").contains("circles"))
+
+fn say(content: str) -> list[str]:
+    let half = content.chars().len() / 2
+    var out: list[str] = []
+    var part = ""
+    var i = 0
+    for c in content.chars():
+        part += f"{c}"
+        i += 1
+        if i == half:
+            out.push(chunk(part))
+            part = ""
+    out.push(chunk(part) + "data: [DONE]\n\n")
+    return out
+
+fn chunk(text: str) -> str:
+    return f"data: {json.to_str(json.obj([("choices", json.Value.Arr([json.obj([("delta", json.obj([("content", ui.text(text))]))])]))]))}\n\n"
+
+fn call(tool: str, args: list[(str, json.Value)]) -> str:
+    return json.to_str(json.obj([("tool", ui.text(tool)), ("args", json.obj(args))]))
+
+fn done_with(summary: str) -> str:
+    return call("done", [("summary", ui.text(summary))])
+
+fn change(old: str, new: str) -> str:
+    return call("edit", [("path", ui.text("word.txt")), ("search", ui.text(old)), ("replace", ui.text(new))])
+
+fn scripted(body: str) -> str:
+    let turn = body.count("\"role\":\"assistant\"")
+    if body.contains("This turn only, answer in plain text"):
+        return "read the big file, nothing in it"
+    if body.contains("fill the context"):
+        if body.contains("Summary of the conversation so far"):
+            return done_with("ok")
+        return call("read_file", [("path", ui.text("big.txt")), ("start", ui.number(turn * 20 + 1))])
+    var replies: list[str] = []
+    if body.contains("which word"):
+        replies = ["hm", call("read_file", [("path", ui.text("word.txt"))]), done_with("plum\nđường")]
+    elif body.contains("fix the word"):
+        replies = ["1. read 2. fix", call("read", [("command", ui.text("cat word.txt"))]), change("plum", "pear"), done_with("a"), change("pear", "good"), done_with("b")]
+    elif body.contains("go around"):
+        replies = [call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", [])]
+    return replies[turn] if turn < replies.len() else done_with("out of script")
+
+fn fake_model(r: http.Request) -> http.Response:
+    let body = r.text().unwrap_or("")
+    let hangs = body.contains("never answer")
+    let parts = say(scripted(body))
+    return http.stream(200, "text/event-stream", async fn(w):
+        if hangs:
+            await task.sleep_ms(20000)
+        for p in parts:
+            if not await w.write(p):
+                return
+    )
+
+@test
+async fn whole_tasks():
+    let home = "build/test-e2e"
+    assert(fs.create_dir_all(home + "/.agent").is_ok())
+    let cleared = fs.remove(home + "/agent.db")
+    let root = fs.real_path(home).unwrap_or("")
+    let word = home + "/word.txt"
+    assert(fs.write_text(word, "the secret word is plum\n").is_ok())
+    var app = http.app()
+    app.on("POST", "/v1/chat/completions", fn(r): fake_model(r))
+    match http.bind("127.0.0.1:0", http.options()):
+        Err(e) => panic(e.text())
+        Ok(host) =>
+            let running = host.run(app)
+            var cfg = test_config("http://" + host.local_addr(), home + "/agent.db", 12)
+            cfg.context_limit = 12000
+            cfg.auto_plan = false
+            cfg.repo_map = true
+            let seen: Rc[list[json.Value]] = rc([])
+            let (first, watching, place) = (cfg, recorder(seen, false), root)
+            let answered = await agent.ask(first, place, [], "which word?", watching, stop.fresh())
+            assert_eq(answered.outcome, agent.Outcome.Done("plum\nđường"))
+            assert_eq(answered.msgs.len(), 7)
+            assert_eq(kinds(seen), "start llm llm tool_call tool_result llm tool_call done")
+
+            seen.set([])
+            var fixing = cfg
+            fixing.plan = true
+            fixing.verify = Some("grep good word.txt")
+            let (again, there) = (recorder(seen, false), root)
+            let fixed = await agent.ask(fixing, there, [], "fix the word", again, stop.fresh())
+            assert_eq(fixed.outcome, agent.Outcome.Done("b"))
+            assert_eq(kinds(seen), "start llm plan progress llm tool_call tool_result progress llm tool_call edited tool_result progress llm tool_call verify llm tool_call edited tool_result llm tool_call verify progress done")
+            assert_eq(fs.read_text(word), Ok("the secret word is good\n"))
+            assert(fixed.msgs.any(fn(m): m.content.contains("Verification `grep good word.txt` failed") and m.content.contains("exit code 1")))
+            match undone(cfg, root):
+                Err(e) => panic(e)
+                Ok(_) => assert_eq(fs.read_text(word), Ok("the secret word is plum\n"))
+
+            var limited = cfg
+            limited.max_verify_attempts = 1
+            limited.verify = Some("exit 1")
+            let (hopeless, place2) = (recorder(rc([]), false), root)
+            let failed = await agent.ask(limited, place2, [], "fix the word", hopeless, stop.fresh())
+            match failed.outcome:
+                agent.Outcome.Failed(why) => assert(why.contains("still fails after 1 attempts"), why)
+                _ => panic("should fail")
+            assert(fs.write_text(word, "the secret word is plum\n").is_ok())
+
+            let (circling, mute, place3) = (cfg, recorder(rc([]), false), root)
+            let stuck = await agent.ask(circling, place3, [], "go around", mute, stop.fresh())
+            match stuck.outcome:
+                agent.Outcome.Failed(why) => assert(why.starts_with("stuck: made the same git_status call 5 times"), why)
+                _ => panic("should be stuck")
+
+            let halt = stop.fresh()
+            let (hanging, firing, quiet, place4) = (cfg, halt, recorder(rc([]), false), root)
+            let began = time.now_ms()
+            let stopping = stop_later(firing, 300)
+            let cancelled = await agent.ask(hanging, place4, [], "never answer", quiet, halt)
+            assert_eq(cancelled.outcome, agent.Outcome.Cancelled)
+            assert(time.now_ms() - began < 5000)
+
+            assert(fs.write_text(home + "/big.txt", ("x".repeat(200) + "\n").repeat(400)).is_ok())
+            seen.set([])
+            var tight = cfg
+            tight.context_limit = 6000
+            tight.max_turns = 20
+            let (last, place5) = (recorder(seen, false), root)
+            let compacted = await agent.ask(tight, place5, [model.Message(role="system", content="s")], "fill the context", last, stop.fresh())
+            assert_eq(compacted.outcome, agent.Outcome.Done("ok"))
+            assert_eq(kinds(seen).count("compacted"), 1)
+            assert_eq(compacted.msgs[0].content, "s")
+            assert(compacted.msgs[1].content.contains("read the big file, nothing in it") and compacted.msgs[1].content.contains("Current request: fill the context"))
+            host.close()
+
+@test
+fn relay_settings_and_sealing():
+    let text = "server:\n  addr: \"${A:-0.0.0.0:1}\"\n  max_rooms: 3\nandroid:\n  sha256_cert_fingerprints:\n    - \"${P:-}\"\n    - ab, cd\n"
+    let set = relay.parse(text, fn(n): "1.2.3.4:5" if n == "A" else "").unwrap_or(relay.defaults())
+    assert_eq((set.addr, set.max_rooms, set.max_clients, set.fingerprints), ("1.2.3.4:5", 3, 8, ["AB", "CD"]))
+    assert_eq(relay.expand("x${N:-y}z", fn(_): ""), Ok("xyz"))
+    for bad in ["${N}", "${N", "${:-x}"]:
+        assert(relay.expand(bad, fn(_): "").is_err(), bad)
+    assert(relay.parse("server:\n  max_rooms: 0\n", fn(_): "").is_err())
+    assert_eq(remote.room_for("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    let sealed = remote.encrypt("tok", "xin chào")
+    assert_eq(remote.decrypt("tok", sealed), Some("xin chào"))
+    assert_eq((remote.decrypt("other", sealed), remote.decrypt("tok", "AAAA"), remote.decrypt("tok", "?")), (None, None, None))
+    assert(remote.qr_page("https://rc.example.com/#t=ab").unwrap_or("").contains("<svg"))
+
+fn from_phone_to_agent(s: ws.Socket, token: str, body: str):
+    let sent = s.send(remote.relay_message("agent", ui.event("enc", [("v", ui.text(remote.encrypt(token, body)))])))
+
+async fn phone_reads(s: ws.Socket, token: str, kind: str) -> json.Value:
+    while true:
+        match await s.recv():
+            None => break
+            Some(m) =>
+                let v = relay.incoming(m)
+                let data = json.get(v, "data").unwrap_or(json.Value.Null)
+                let plain = json.parse(remote.decrypt(token, ui.text_at(data, "v")).unwrap_or("")).unwrap_or(json.Value.Null)
+                if ui.text_at(plain, "kind") == kind:
+                    return plain
+    return json.Value.Null
+
+fn hears(s: ws.Socket, token: str, kind: str) -> task.Task[json.Value]:
+    return phone_reads(s, token, kind)
+
+fn enters(s: ws.Socket, token: str):
+    let sent = s.send(ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(remote.room_for(token))), ("role", ui.text("client"))]))))
+
+async fn pairs(s: ws.Socket, token: str, out: Rc[str]):
+    enters(s, token)
+    from_phone_to_agent(s, token, "{\"type\":\"task\",\"text\":\"too early\"}")
+    from_phone_to_agent(s, token, "{\"type\":\"hello\"}")
+    out.set(ui.text_at(await hears(s, token, "rekey"), "t"))
+
+async fn controls(s: ws.Socket, token: str, log: Rc[list[str]]):
+    enters(s, token)
+    from_phone_to_agent(s, token, "{\"type\":\"hello\"}")
+    let ack = await hears(s, token, "hello_ack")
+    log.update(fn(l: inout list[str]): l.push(f"backlog {ui.int_at(ack, "events")}"))
+    from_phone_to_agent(s, token, "{\"type\":\"task\",\"text\":\"from phone\"}")
+    let ask = await hears(s, token, "approval")
+    log.update(fn(l: inout list[str]): l.push(ui.text_at(ask, "command")))
+    from_phone_to_agent(s, token, f"{{\"type\":\"approve\",\"id\":{ui.int_at(ask, "id")},\"ok\":true}}")
+    let closed = await hears(s, token, "approval_closed")
+    log.update(fn(l: inout list[str]): l.push(f"closed {ui.bool_at(closed, "ok")}"))
+    let second = await hears(s, token, "approval")
+    from_phone_to_agent(s, token, "{\"type\":\"cancel\"}")
+    let stopped = await hears(s, token, "rc_stopped")
+    log.update(fn(l: inout list[str]): l.push(ui.text_at(stopped, "kind")))
+
+@test
+async fn a_phone_pairs_and_controls_the_agent():
+    match http.bind("127.0.0.1:0", http.options()):
+        Err(e) => panic(e.text())
+        Ok(host) =>
+            let running = host.run(relay.app(relay.defaults()))
+            let url = "http://" + host.local_addr()
+            let socket = "ws://" + host.local_addr() + "/ws"
+            let (tx, rx) = thread.channel[terminal.Input]()
+            let cancelled = rc(false)
+            let hit = cancelled
+            let (base, lines) = (url, tx)
+            match await remote.start(base, [], lines, fn(): hit.set(true)):
+                Err(e) => panic(e)
+                Ok(phone) =>
+                    assert(phone.link.starts_with(url + "/#t="))
+                    phone.publish(remote.message("start", [("task", ui.text("earlier"))]))
+                    let qr_token = phone.token.get()
+                    let given = rc("")
+                    let (first, seen) = (qr_token, given)
+                    let paired = await fetch.websocket(fetch.request("GET", socket), ws.options(), fn(s): pairs(s, first, seen))
+                    assert(paired.is_ok())
+                    assert_eq(await rx.recv(), terminal.Input.Paired)
+                    assert(given.get().len() == 40 and given.get() != qr_token)
+                    assert_eq(phone.token.get(), given.get())
+                    assert_eq(phone.next_task(), None)
+                    let log: Rc[list[str]] = rc([])
+                    let (token, notes) = (given.get(), log)
+                    let session = fetch.websocket(fetch.request("GET", socket), ws.options(), fn(s): controls(s, token, notes))
+                    assert_eq(await rx.recv(), terminal.Input.Phone)
+                    assert_eq(phone.next_task(), Some("from phone"))
+                    assert_eq(phone.count(), 1)
+                    assert_eq(await phone.ask("run", [("command", ui.text("ls"))]), Some(true))
+                    assert_eq(await phone.ask("run", [("command", ui.text("rm"))]), None)
+                    assert(cancelled.get())
+                    phone.stop()
+                    assert((await session).is_ok())
+                    assert_eq(log.get(), ["backlog 1", "ls", "closed true", "rc_stopped"])
+            let refused = await remote.start("http://127.0.0.1:1", [], tx, fn(): ())
+            assert(refused.is_err())
+            host.close()
+
+@test
+fn eval_counts_what_the_agent_did():
+    let events = ["{\"kind\":\"llm\",\"timings\":{\"prompt_n\":5,\"cache_n\":2,\"predicted_n\":3}}", "{\"kind\":\"tool_result\",\"tool\":\"search\",\"text\":\"no matches for `x`\"}", "{\"kind\":\"llm\",\"timings\":{\"prompt_n\":1}}", "{\"kind\":\"tool_call\",\"call\":{\"tool\":\"read_file\",\"args\":{\"path\":\".\\\\Calc.py\"}}}"]
+    var s = eval.unseen()
+    for e in events:
+        s = eval.note(s, json.parse(e).unwrap_or(json.Value.Null), ["calc.py"])
+    assert_eq((s.turns, s.prompt, s.cached, s.generated, s.searches, s.empty, s.reached), (2, 6, 2, 3, 1, 1, 2))
+    assert_eq(s.touched, ["calc.py"])
+    assert(eval.read_args(["--repeat", "0"]).is_err() and eval.read_args(["--only"]).is_err() and eval.read_args(["--x", "1"]).is_err())
+    assert_eq(eval.read_args(["--only", "py", "--sanity"]).map(fn(a): (a.only, a.flags)), Ok(("py", ["--sanity"])))
+    assert(eval.task_in("prompt = \"x\"").is_err())
+    assert(eval.summary(eval.Totals(runs=2, passed=1, not_found=1, searches=0, empty=0, reached=[3])).contains("passed 1/2 (50%)"))

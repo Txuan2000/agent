@@ -1,0 +1,576 @@
+import advisor
+import agent
+import commands
+import config
+import context
+import edit
+import lessons
+import model
+import outbound
+import remote
+import review
+import server
+import shell
+import skills
+import stop
+import store
+import terminal
+import tools
+import ui
+import std.diff
+import std.fs
+import std.path
+import std.process
+import std.task
+import std.term
+import std.thread
+
+fn help() -> str:
+    return """  /serve [force]         start llama-server with the [serve] settings (stops when you exit)
+  /stop                  stop the server started by this session
+  /model [n|name]        list the models, or switch for this session
+  /status                server, model, context use, settings
+  /config [user]         edit the repo config (or the per-user one) in $EDITOR, then reload it
+  /undo                  restore the files changed by the last task
+  /plan on|off|auto      planning turn before acting
+  /accept-all [on|off]   run every command without asking (this session)
+  /read-all              read-only access to any path on this drive for this session (secrets stay blocked)
+  /bash <command>        run a bash command now (normal approval applies)
+  /ask <question>        ask the cloud advisor (needs cloud = true; you approve exactly what is sent)
+  /review                ask the cloud advisor whether the last task's change does what it asked
+  /lessons               list the saved lessons (.agent/lessons.md)
+  /rc [relay-url|stop]   control this session from a phone: opens a page with a QR code
+  /skills                list skills (.claude/skills, .claude/commands, here or in your home folder)
+  /clear                 start a new conversation
+  /exit                  quit (Ctrl+D also works)
+
+  Esc or Ctrl+C cancels the running task. Prompts typed while a task runs are queued.
+  Shift+Enter, Ctrl+J or a trailing \\ adds a line. Tab completes commands, ↑↓ history, Ctrl+R search."""
+
+fn builtin() -> list[str]:
+    return ["/accept-all", "/ask", "/bash", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/read-all", "/review", "/serve", "/skills", "/status", "/stop", "/undo"]
+
+struct Repl:
+    root: str
+    s: terminal.Screen
+    cfg: Rc[config.Config]
+    msgs: Rc[list[model.Message]]
+    carry: Rc[str]
+    server: Rc[Option[server.Server]]
+    remote: Rc[Option[remote.Remote]]
+
+fn chat_models(cfg: config.Config) -> list[str]:
+    let dir = path.parent(cfg.serve.model)
+    if cfg.serve.model == "":
+        return []
+    var out: list[str] = []
+    for name in fs.list_dir(dir).unwrap_or([]):
+        let lower = name.to_lower()
+        if lower.ends_with(".gguf") and not lower.contains("embed") and not lower.contains("mmproj"):
+            out.push(path.join(dir, name))
+    out.sort()
+    return out
+
+fn stem(file: str) -> str:
+    let name = path.file_name(file)
+    return name.slice(0, name.len() - 5) if name.to_lower().ends_with(".gguf") else name
+
+fn pick(names: list[str], wanted: str) -> list[int]:
+    var all: list[int] = []
+    for i in range(names.len()):
+        all.push(i)
+    let n = wanted.parse_int().unwrap_or(0)
+    if n >= 1 and n <= names.len():
+        return [n - 1]
+    let exact = all.filter(fn(i): names[i].to_lower() == wanted.to_lower())
+    if not exact.is_empty():
+        return [exact[0]]
+    return all.filter(fn(i): names[i].to_lower().contains(wanted.to_lower()))
+
+fn asks_cloud(r: Repl) -> bool:
+    if not r.cfg.get().cloud:
+        r.s.note("cloud advice is off for this repo: set cloud = true with /config (secrets are removed and you approve every request)")
+        return false
+    return true
+
+impl Repl:
+    fn keep(self, note: str):
+        if self.msgs.get().is_empty():
+            let before = self.carry.get()
+            self.carry.set(note if before == "" else f"{before}\n\n{note}")
+        else:
+            self.msgs.update(fn(v: inout list[model.Message]): v.push(model.Message(role="user", content=note)))
+
+    fn refresh(self):
+        let cfg = self.cfg.get()
+        let used = self.s.used.get()
+        let context = f"{used / 1000}.{used % 1000 / 100}k tokens" if used > 0 else "new conversation"
+        let plan = " · plan on" if cfg.plan else ""
+        let accept = " · accept-all on" if self.s.accept_all.get() else ""
+        self.s.status.set(f"{commands.model_name(cfg)} · {context}{plan}{accept}")
+
+    fn serve(self, force: bool) -> task.Task[()]:
+        return serve(self, force)
+
+    fn halt_server(self, quiet: bool):
+        match self.server.replace(None):
+            Some(s) =>
+                s.child.kill()
+                s.child.close()
+                self.s.note("● server stopped")
+            None =>
+                if not quiet:
+                    self.s.note("no server was started by this session (stop it where it was started)")
+
+    fn run(self, text: str, from_phone: bool) -> task.Task[()]:
+        return run_task(self, text, from_phone)
+
+    fn publish_models(self):
+        match self.remote.get():
+            None => pass
+            Some(phone) =>
+                let cfg = self.cfg.get()
+                var names = config.provider_models(config.load_providers())
+                names.extend(chat_models(cfg).map(fn(f): stem(f)))
+                phone.set_models(names, commands.model_name(cfg))
+
+    fn end_remote(self) -> bool:
+        match self.remote.replace(None):
+            None => return false
+            Some(phone) =>
+                phone.stop()
+                return true
+
+    fn command(self, line: str) -> task.Task[bool]:
+        return command(self, line)
+
+    fn consult(self, label: str, q: outbound.Question) -> task.Task[Option[str]]:
+        return consult(self, label, q)
+
+    fn switch(self, name: str) -> task.Task[()]:
+        return switch_model(self, name)
+
+    fn verify(self) -> task.Task[()]:
+        return verify(self)
+
+    fn during(self, command: str) -> task.Task[Result[shell.Ran, str]]:
+        return cancellable(self, command)
+
+    fn show_link(self, link: str):
+        match remote.open_page(link):
+            Ok(_) => self.s.out(f"  {self.s.green("●")} remote control on: scan the QR code in your browser with the phone")
+            Err(e) => self.s.failure(e)
+        self.s.note(f"link (one phone, once; /rc stop ends it): {link}")
+
+    fn reload(self):
+        match config.load(self.root):
+            Err(e) => self.s.failure(e)
+            Ok(loaded) =>
+                let old = self.cfg.get()
+                var cfg = loaded
+                cfg.read_all = cfg.read_all or old.read_all
+                if cfg.accept_all != old.accept_all:
+                    self.s.accept_all.set(cfg.accept_all)
+                self.cfg.set(cfg)
+                self.s.note("config reloaded (use /clear to rebuild the prompt)")
+
+async fn serve(r: Repl, force: bool):
+    let cfg = r.cfg.get()
+    if cfg.openai:
+        r.s.note("the configured server is OpenAI-compatible (not llama-server): nothing to start here")
+        return
+    r.s.set_busy("Starting llama-server")
+    let screen = r.s
+    let got = await server.start(cfg, force, fn(n): screen.note(n))
+    r.s.set_busy("")
+    r.s.since.set(0)
+    match got:
+        Ok(s) =>
+            r.s.out(f"  {r.s.green("●")} ready in {s.ready_ms / 1000}s " + r.s.dim(f"(log: {s.log})"))
+            r.server.set(Some(s))
+        Err(e) => r.s.failure(e)
+
+async fn switch_model(r: Repl, wanted: str):
+    let cfg = r.cfg.get()
+    let providers = config.load_providers()
+    let remote = config.provider_models(providers)
+    let local = chat_models(cfg)
+    var names = remote
+    names.extend(local.map(fn(f): stem(f)))
+    let current = commands.model_name(cfg)
+    if wanted == "":
+        if names.is_empty():
+            r.s.note("no models: add providers.json next to the user config, or set [serve] model (/config user)")
+            return
+        for i in range(names.len()):
+            var about = "provider"
+            if i >= remote.len():
+                let megabytes = fs.stat(local[i - remote.len()]).map(fn(f): f.size / 1000000).unwrap_or(0)
+                about = f"local {megabytes / 1000}.{megabytes % 1000 / 100} GB"
+            r.s.out(f"  {r.s.green("●") if names[i] == current else " "} {i + 1} {names[i]} {r.s.dim(about)}")
+        r.s.note("/model <number or name> switches")
+        return
+    let found = pick(names, wanted)
+    if found.len() != 1:
+        r.s.failure(f"{found.len()} models match \"{wanted}\"; /model lists them")
+        return
+    let name = names[found[0]]
+    if name == current:
+        r.s.note("already the current model")
+        return
+    if found[0] < remote.len():
+        match config.find_provider(providers, name):
+            None => r.s.failure(f"{name} is not in providers.json")
+            Some(provider) =>
+                match config.with_provider(cfg, provider, name):
+                    Err(e) => r.s.failure(e)
+                    Ok(next) =>
+                        r.cfg.set(next)
+                        let up = await model.health(next)
+                        r.s.out(f"  model → {r.s.bold(name)} {r.s.green("●") if up else r.s.red("● unreachable")} " + r.s.dim(f"(this session; to keep it: model = \"{name}\" with /config user)"))
+        return
+    var next = cfg
+    if cfg.openai:
+        next.server = "http://127.0.0.1:8080"
+        next.api_key = None
+        next.openai = false
+        next.model = ""
+        next.named = ""
+    next.serve.model = local[found[0] - remote.len()]
+    let probe = next
+    r.cfg.set(next)
+    r.s.out(f"  model → {r.s.bold(name)} " + r.s.dim("(this session; to keep it, set [serve] model with /config user)"))
+    if r.server.get().is_some():
+        r.halt_server(true)
+        await r.serve(false)
+    elif await model.health(probe):
+        r.s.note("the running server was started elsewhere: stop it there, then /serve here to load this model")
+    else:
+        r.s.note("/serve starts it")
+
+async fn status(r: Repl):
+    let cfg = r.cfg.get()
+    let (probe, other) = (cfg, cfg)
+    let up = await model.health(probe)
+    let (limit, compact) = context.limits(cfg.context_limit, cfg.compact_at, await model.server_context(other))
+    let owner = " (started here)" if r.server.get().is_some() else ""
+    r.s.out(f"  server   {cfg.server} {r.s.green("running") if up else r.s.red("stopped")}{owner}")
+    r.s.out(f"  model    {commands.model_name(cfg)}")
+    r.s.out(f"  context  {r.s.used.get()} / {limit} tokens (compacts at {compact}) · {r.msgs.get().len()} messages")
+    r.s.out(f"  plan     {cfg.plan} · auto plan {cfg.auto_plan} · repo map {cfg.repo_map} · accept-all {r.s.accept_all.get()}")
+    let verify = shell.verify_command(cfg, r.root)
+    r.s.out(f"  rc       {r.remote.get().map(fn(phone): phone.status.get()).unwrap_or("off (/rc to control this session from a phone)")}")
+    r.s.out(f"  verify   {verify if verify != "" else "(none)"}")
+
+async fn consult(r: Repl, label: str, q: outbound.Question) -> Option[str]:
+    let halt = stop.fresh()
+    r.s.begin(halt)
+    let reason = q.reason
+    let asked = q
+    let reply = (await terminal.advise(r.s, r.cfg.get(), asked)).map(fn(a): tidy(q.unmask(a)))
+    r.s.end()
+    match store.begin(r.cfg.get().db, r.root, label):
+        Err(e) => r.s.failure(f"could not log the exchange: {e}")
+        Ok(log) =>
+            store.log(log, "advice", ui.event("advice", [("reason", ui.text(reason)), ("text", ui.optional(reply))]))
+            log.db.close()
+    if reply.is_none():
+        r.s.note("not sent")
+    return reply
+
+fn tidy(answer: str) -> str:
+    return answer.lines().filter(fn(l): not ["<final_answer>", "</final_answer>"].contains(l.trim())).join("\n").trim()
+
+async fn ask(r: Repl, question: str):
+    if question == "":
+        r.s.note("usage: /ask <question>")
+        return
+    if not asks_cloud(r):
+        return
+    let cfg = r.cfg.get()
+    match outbound.prepare("the user asks for a second opinion", agent.advice_text(r.msgs.get(), question, "the user asks for a second opinion"), outbound.known_secrets(r.root), cfg.cloud_mask):
+        Err(e) => r.s.failure(e)
+        Ok(q) =>
+            match await r.consult(f"/ask {question}", q):
+                None => pass
+                Some(answer) =>
+                    r.s.draw(r.s.text_block(terminal.printable(answer), true))
+                    r.keep(f"Advice from the cloud advisor on \"{question}\" (it can be wrong):\n{advisor.compact(answer)}")
+
+async fn review_last(r: Repl):
+    if not asks_cloud(r):
+        return
+    let cfg = r.cfg.get()
+    match review.request(cfg, r.root, outbound.known_secrets(r.root)):
+        Err(e) => r.s.note(e)
+        Ok(target) =>
+            match await r.consult("/review", target.question):
+                None => pass
+                Some(answer) =>
+                    r.s.draw(r.s.text_block(terminal.printable(answer), true))
+                    match review.lesson_in(answer):
+                        Some(lesson) =>
+                            r.s.note(f"lesson: {lesson}")
+                            if await r.s.confirm("Save this lesson to .agent/lessons.md?"):
+                                match lessons.append(r.root, lesson, target.task):
+                                    Ok(_) => r.s.note("saved; similar requests will get it")
+                                    Err(e) => r.s.failure(e)
+                            return
+                        None => pass
+                    let wanted = review.edits_in(answer)
+                    if not wanted.is_empty():
+                        match review.plan(r.root, wanted):
+                            Err(e) => r.s.failure(f"the reviewer's edits cannot be applied as written: {e}")
+                            Ok(changes) =>
+                                for c in changes:
+                                    let name = review.relative(r.root, c.file)
+                                    r.s.draw(r.s.bold(f"● Update({terminal.printable(name)})") + "\n" + r.s.patch(diff.unified(c.before.unwrap_or(""), c.after, name, name, 2), 40))
+                                if await r.s.confirm(f"Apply the reviewer's edits to {changes.len()} file(s)? (/undo reverts them)"):
+                                    match review.apply(cfg, r.root, changes):
+                                        Err(e) => r.s.failure(f"stopped: {e}")
+                                        Ok(files) =>
+                                            r.s.out(r.s.green("✓ ") + r.s.dim(f"applied to {files.join(", ")}"))
+                                            await r.verify()
+                                            r.s.note("/review again to check it (an approval offers a lesson)")
+                                            return
+                    r.keep(f"Review of the last change by the cloud advisor (it can be wrong):\n{answer}")
+
+async fn verify(r: Repl):
+    let cfg = r.cfg.get()
+    let command = shell.verify_command(cfg, r.root)
+    if command == "":
+        r.s.note("no verify command configured: check the change yourself")
+        return
+    if cfg.verify_asks and not shell.is_allowed(command, cfg.allow) and not await r.s.permit(command):
+        return
+    let shown = r.s
+    match await r.during(command):
+        Ok(ran) => shown.show(ui.event("verify", [("command", ui.text(command)), ("ok", ui.flag(ran.ok)), ("output", ui.text(ran.text))]))
+        Err(e) => shown.failure(e)
+
+async fn cancellable(r: Repl, command: str) -> Result[shell.Ran, str]:
+    let halt = stop.fresh()
+    r.s.begin(halt)
+    r.s.set_busy(f"Running {command}")
+    let got = await shell.run(r.cfg.get(), r.root, command, halt)
+    r.s.end()
+    return got
+
+async fn bash(r: Repl, line: str):
+    if line == "":
+        r.s.note("usage: /bash <command>")
+        return
+    if not shell.is_allowed(line, r.cfg.get().allow) and not await r.s.permit(line):
+        r.s.note("command denied")
+        return
+    match await r.during(line):
+        Err(e) => r.s.failure(e)
+        Ok(ran) =>
+            let output = tools.clip(ran.text, 4000)
+            r.s.draw(r.s.block(output, 40, "0" if ran.ok else "31"))
+            r.keep(f"Direct bash command: {line}\nOutput:\n{tools.clip(output, 1600)}")
+
+async fn configure(r: Repl, user: bool):
+    r.s.pause()
+    r.s.keyboard_off()
+    let got = await commands.edit_config(r.root, user)
+    r.s.resume()
+    match got:
+        Ok(done) => r.s.note(done)
+        Err(e) => r.s.failure(e)
+    r.reload()
+
+async fn undo(r: Repl):
+    match commands.last_change(r.cfg.get(), r.root):
+        Err(e) => r.s.note(e)
+        Ok(change) =>
+            r.s.draw(commands.changed_files(change))
+            if await r.s.confirm("Undo the last task's file changes? This overwrites any later changes to these files."):
+                match store.restore(change):
+                    Ok(_) => r.s.note("restored")
+                    Err(e) => r.s.failure(e)
+
+fn toggle(arg: str, now: bool) -> bool:
+    return arg == "on" if ["on", "off"].contains(arg) else now
+
+async fn command(r: Repl, line: str) -> bool:
+    let words = line.split_whitespace()
+    let name = words[0]
+    let arg = words[1] if words.len() > 1 else ""
+    let rest = line.trim().slice(name.len(), line.trim().len()).trim()
+    let console = r
+    match name:
+        "/exit" | "/quit" => return false
+        "/help" => r.s.out(help())
+        "/serve" => await r.serve(arg == "force")
+        "/stop" => r.halt_server(false)
+        "/model" =>
+            await switch_model(console, rest)
+            r.publish_models()
+        "/status" => await status(console)
+        "/clear" =>
+            r.msgs.set([])
+            r.carry.set("")
+            r.s.used.set(0)
+            r.s.note("new conversation")
+        "/accept-all" =>
+            r.s.accept_all.set(toggle(arg, r.s.accept_all.get()))
+            r.s.note("accept-all on: commands run without asking" if r.s.accept_all.get() else "accept-all off: commands need your approval")
+        "/plan" =>
+            var cfg = r.cfg.get()
+            cfg.plan = toggle(arg, cfg.plan and arg != "auto")
+            cfg.auto_plan = arg == "auto" if ["off", "auto"].contains(arg) else cfg.auto_plan
+            r.s.note("plan " + ("on" if cfg.plan else "auto" if cfg.auto_plan else "off"))
+            r.cfg.set(cfg)
+        "/read-all" =>
+            var cfg = r.cfg.get()
+            cfg.read_all = true
+            r.cfg.set(cfg)
+            r.keep("read_all is enabled for this session. Read commands may open any path on the project drive; writes remain project-only, and blocked secrets stay inaccessible.")
+            r.s.note("read-all enabled for this session (same drive; secret files remain blocked)")
+        "/rc" => await control(console, rest)
+        "/config" => await configure(console, arg == "user")
+        "/ask" => await ask(console, rest)
+        "/bash" => await bash(console, rest)
+        "/review" => await review_last(console)
+        "/undo" => await undo(console)
+        "/lessons" =>
+            let all = lessons.load(r.root)
+            for l in all:
+                r.s.out("  - " + terminal.printable(l))
+            r.s.note(lessons.file_of(r.root) if not all.is_empty() else "no lessons yet: an approving /review (LGTM) offers one to save")
+        "/skills" =>
+            let all = skills.discover(r.root)
+            for k in all:
+                r.s.out("  " + r.s.accent("/" + terminal.printable(k.name)) + " " + r.s.dim(terminal.fit(k.description, 100)))
+            if all.is_empty():
+                r.s.note("no skills: add .claude/skills/<name>/SKILL.md or .claude/commands/<name>.md (here or in your home folder)")
+        other =>
+            for k in skills.discover(r.root):
+                if "/" + k.name == other:
+                    match skills.task(k, rest):
+                        Ok(text) =>
+                            r.s.note(f"· skill {k.name} ({k.dir})")
+                            await r.run(text, false)
+                        Err(e) => r.s.failure(e)
+                    return true
+            r.s.failure(f"unknown command {other}; /help lists them")
+    return true
+
+async fn run_task(r: Repl, text: str, from_phone: bool):
+    let cfg = r.cfg.get()
+    let probe = cfg
+    if not cfg.openai and not await model.health(probe):
+        r.s.failure("the model server is not reachable; start it with /serve")
+        return
+    let halt = stop.fresh()
+    r.s.begin(halt)
+    let before = r.carry.replace("")
+    let question = text if before == "" else f"{before}\n\n{text}"
+    let front = r.remote.get().map(fn(phone): remote.front(phone, r.s, cfg, from_phone)).unwrap_or(terminal.front(r.s, cfg))
+    let finished = await agent.ask(cfg, r.root, r.msgs.get(), question, front, halt)
+    r.msgs.set(finished.msgs)
+    r.s.end()
+    let outcome = match_outcome(finished.outcome)
+    match r.remote.get():
+        Some(phone) => phone.publish(remote.message("idle", [("outcome", ui.text(outcome))]))
+        None => pass
+
+fn match_outcome(o: agent.Outcome) -> str:
+    match o:
+        agent.Outcome.Done(_) => return "done"
+        agent.Outcome.Failed(_) => return "failed"
+        agent.Outcome.Cancelled => return "cancelled"
+
+async fn control(r: Repl, arg: str):
+    if arg == "stop":
+        r.s.note("● remote control stopped: the link no longer works" if r.end_remote() else "remote control is not running")
+        return
+    match r.remote.get():
+        Some(phone) =>
+            r.s.out(f"  {r.s.green("●")} remote control: {phone.status.get()}")
+            if phone.paired.get():
+                r.s.note("the QR code was used by the paired phone; /rc stop, then /rc, for a new one")
+            else:
+                r.show_link(phone.link)
+            return
+        None => pass
+    let relay = arg if arg != "" else r.cfg.get().rc_relay
+    if relay == "":
+        r.s.failure("no relay: run /rc https://<your relay> or set rc_relay with /config user")
+        return
+    let screen = r.s
+    match await remote.start(relay, r.cfg.get().rc_stun, r.s.lines, fn(): screen.interrupt()):
+        Err(e) => r.s.failure(e)
+        Ok(phone) =>
+            r.show_link(phone.link)
+            r.remote.set(Some(phone))
+            r.publish_models()
+
+fn banner(r: Repl, up: bool):
+    let cfg = r.cfg.get()
+    let verify = shell.verify_command(cfg, r.root)
+    r.s.out(r.s.accent("✻ ") + r.s.bold("Local Agent"))
+    r.s.out(f"  {commands.model_name(cfg)} · {cfg.server} · {r.s.green("● running") if up else r.s.red("● stopped")}")
+    r.s.note(f"{r.root}")
+    r.s.note(f"verify: {verify if verify != "" else "(none)"}")
+    if r.s.accept_all.get():
+        r.s.out("  " + r.s.yellow("accept-all on: commands run without asking (/accept-all off)"))
+    r.s.note("/help for commands · Esc cancels a task · /exit to quit")
+
+async fn run(cfg: config.Config, root: str):
+    let (tx, rx) = thread.channel[terminal.Input]()
+    let tty = term.has_keyboard() and term.has_screen()
+    let s = terminal.screen(tx, tty, tty)
+    s.accept_all.set(cfg.accept_all)
+    let (screen, settings) = (s, cfg)
+    let r = Repl(root=root, s=screen, cfg=rc(settings), msgs=rc([]), carry=rc(""), server=rc(None), remote=rc(None))
+    let probe = cfg
+    let up = await model.health(probe)
+    r.refresh()
+    if tty:
+        s.load_history()
+        s.resume()
+    let ticking = s.ticks()
+    banner(r, up)
+    if not up and cfg.openai:
+        s.failure(f"cannot reach {cfg.server}: check server, model and api_key_env")
+    elif not up and server.command(cfg).is_ok():
+        if await s.confirm("The model server is not running. Start it now?"):
+            await r.serve(false)
+    while true:
+        r.refresh()
+        var names = builtin()
+        names.extend(skills.discover(r.root).map(fn(k): "/" + k.name))
+        terminal.set_commands(s, names)
+        s.draw("" if tty else "> ")
+        if not tty:
+            let reader = s.read()
+        match await rx.recv():
+            terminal.Input.Line(line) =>
+                let text = line.trim()
+                if text.starts_with("/"):
+                    if not await r.command(text):
+                        break
+                elif text != "":
+                    await r.run(text, false)
+            terminal.Input.Closed => break
+            terminal.Input.Phone =>
+                match r.remote.get().and_then(fn(phone): phone.next_task()):
+                    Some(wanted) =>
+                        s.out("\n" + s.accent("◆ ") + s.bold("from the phone: " + terminal.printable(wanted)))
+                        await r.run(wanted, true)
+                    None => pass
+            terminal.Input.Model(name) =>
+                s.note(f"phone: switch model to {name}")
+                await r.switch(name)
+                r.publish_models()
+            terminal.Input.Paired =>
+                let used = fs.remove(remote.qr_file())
+                s.note("● phone paired: the QR code no longer works (/rc stop, then /rc, for another phone)")
+    let had_remote = r.end_remote()
+    if had_remote:
+        await task.sleep_ms(300)
+    r.halt_server(true)
+    s.pause()
+    s.keyboard_off()

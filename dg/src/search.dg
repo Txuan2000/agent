@@ -1,0 +1,41 @@
+import config
+import tools
+import std.fs
+import std.grep
+import std.ignore
+
+fn max_hits() -> int:
+    return 50
+
+fn useful_glob(glob: str) -> str:
+    let g = glob.trim()
+    if ["true", "false", "null", "*", "**"].contains(g):
+        return ""
+    return g
+
+fn search(root: str, pattern: str, glob: str, files_only: bool) -> Result[str, str]:
+    let matcher = grep.compile(pattern).map_err(fn(e): f"invalid regex `{pattern}`: {e}")?
+    let base = fs.real_path(root).map_err(fn(e): config.error_text(e))?
+    var walk = ignore.options()
+    let wanted = useful_glob(glob)
+    if wanted != "":
+        walk.overrides = [wanted]
+    if tools.is_denied(base):
+        return Err("access is blocked (secrets or VCS internals)")
+    let files = ignore.walk(base, walk)?.filter(fn(f): not tools.is_denied(f.rel))
+    if files.is_empty() and wanted != "":
+        return Ok(f"glob `{wanted}` matches no readable file; omit glob or use one like \"*.rs\" or \"src/**\"")
+    var options = grep.options()
+    options.first_only = files_only
+    options.max_results = max_hits() + 1
+    options.max_line = 200
+    let hits = grep.search(matcher, files, options).hits
+    if hits.is_empty():
+        return Ok(f"no matches for `{pattern}`")
+    var out = ""
+    for i in range(hits.len()):
+        let row = hits[i].rel if files_only else f"{hits[i].rel}:{hits[i].line}: {hits[i].text}"
+        if i == max_hits() or out.len() + row.len() > tools.max_output():
+            return Ok(out + f"[more results not shown after the first {i}; narrow the pattern or use glob]\n")
+        out += row + "\n"
+    return Ok(out)

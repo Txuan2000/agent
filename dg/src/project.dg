@@ -1,0 +1,108 @@
+import tools
+import std.bin
+import std.fs
+import std.ignore
+import std.path
+import std.regex
+
+fn map_budget() -> int:
+    return 5000
+
+fn names_per_file() -> int:
+    return 25
+
+fn pattern_for(extension: str) -> str:
+    match extension:
+        "rs" => return "^\\s{0,4}(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+|unsafe\\s+|const\\s+)*(fn|struct|enum|trait|const|static|type|mod|impl)\\s*(?:<[^>]*>\\s*)?([A-Za-z_][A-Za-z0-9_]*)"
+        "dg" => return "^\\s{0,4}(?:async\\s+)?(fn|struct|enum|trait|impl)\\s+([A-Za-z_]\\w*)"
+        "py" => return "^\\s{0,4}(?:async\\s+)?(def|class)\\s+([A-Za-z_]\\w*)"
+        "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => return "^(?:export\\s+)?(?:default\\s+)?(?:declare\\s+)?(?:abstract\\s+)?(?:async\\s+)?(function\\*?|class|interface|type|enum|const|let)\\s+([A-Za-z_$][\\w$]*)"
+        "go" => return "^(func|type|const|var)\\s+(?:\\([^)]*\\)\\s*)?([A-Za-z_]\\w*)"
+        "java" | "kt" | "kts" | "cs" | "scala" => return "^\\s*(?:(?:public|private|protected|internal|static|final|abstract|sealed|data|open)\\s+)*(class|interface|enum|record|object|fun)\\s+([A-Za-z_]\\w*)"
+        _ => return ""
+
+fn definitions(text: str, re: regex.Regex) -> str:
+    var names: list[str] = []
+    var more = 0
+    var last = ""
+    for line in text.lines():
+        if line.len() > 400:
+            continue
+        match re.find(line):
+            None => pass
+            Some(m) =>
+                let name = f"{m.group(1).unwrap_or("")} {m.group(2).unwrap_or("")}"
+                if name == last:
+                    continue
+                last = name
+                if names.len() < names_per_file():
+                    names.push(name)
+                else:
+                    more += 1
+    if more > 0:
+        names.push(f"... (+{more})")
+    return names.join(", ")
+
+fn repo_map(root: str, budget: int) -> str:
+    var compiled: dict[str, regex.Regex] = {}
+    var out = ""
+    var omitted = 0
+    for f in ignore.walk(root, ignore.options()).unwrap_or([]):
+        let extension = path.extension(f.rel)
+        let pattern = pattern_for(extension)
+        if pattern == "" or f.size > 262144 or tools.is_denied(f.rel):
+            continue
+        if omitted >= 20:
+            omitted += 1
+            continue
+        if not compiled.contains(extension):
+            match regex.compile(pattern):
+                Ok(re) => compiled[extension] = re
+                Err(e) => panic(e)
+        let text = bin.lossy_text(fs.read_bytes(f.path).unwrap_or([]))
+        let row = f"{f.rel}: {definitions(text, compiled[extension])}\n"
+        if out.len() + row.len() > budget:
+            omitted += 1
+        else:
+            out += row
+    if omitted > 0:
+        out += f"[{omitted} more files not shown; use search]\n"
+    return out
+
+fn stacks(root: str) -> str:
+    var found: list[str] = []
+    for (marker, name) in [
+        ("dg.toml", "Dungeon"),
+        ("Cargo.toml", "Rust (cargo)"),
+        ("go.mod", "Go"),
+        ("package.json", "JavaScript/TypeScript (npm)"),
+        ("tsconfig.json", "TypeScript"),
+        ("angular.json", "Angular"),
+        ("pyproject.toml", "Python"),
+        ("setup.py", "Python"),
+        ("requirements.txt", "Python"),
+        ("pom.xml", "Java (Maven)"),
+        ("build.gradle", "Java/Kotlin (Gradle)"),
+        ("build.gradle.kts", "Kotlin (Gradle)"),
+    ]:
+        if fs.exists(path.join(root, marker)) and not found.contains(name):
+            found.push(name)
+    return found.join(", ")
+
+fn instructions(root: str) -> str:
+    match tools.resolve(root, "AGENTS.md"):
+        Ok(file) => return tools.shorten(bin.lossy_text(fs.read_bytes(file).unwrap_or([])).trim(), 6000)
+        Err(_) => return ""
+
+fn facts(root: str, with_map: bool) -> str:
+    var out = ""
+    let stack = stacks(root)
+    if stack != "":
+        out += f"\n\nProject stack: {stack}"
+    let map = repo_map(root, map_budget()) if with_map else ""
+    if map != "":
+        out += "\n\nRepository map (file: top-level definitions). Use it to choose files before searching:\n" + map.trim()
+    let written = instructions(root)
+    if written != "":
+        out += "\n\nProject instructions (AGENTS.md):\n" + written
+    return out

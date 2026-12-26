@@ -1,0 +1,137 @@
+import config
+import store
+import tools
+import std.bin
+import std.fs
+import std.path
+
+struct Change:
+    file: str
+    before: Option[str]
+    after: str
+
+fn matches_at(lines: list[str], want: list[str], at: int) -> bool:
+    requires at >= 0 and at <= lines.len() - want.len()
+    for i in range(want.len()):
+        if lines[at + i] != want[i]:
+            return false
+    return true
+
+fn find_block(lines: list[str], want: list[str]) -> (int, int):
+    ensures result.0 >= 0
+    ensures result.0 == 0 or (result.1 >= 0 and result.1 <= lines.len() - want.len())
+    var count = 0
+    var first = 0
+    var at = 0
+    while at <= lines.len() - want.len():
+        invariant at >= 0 and count >= 0 and count <= at
+        invariant count == 0 or (first >= 0 and first <= lines.len() - want.len())
+        if matches_at(lines, want, at):
+            if count == 0:
+                first = at
+            count += 1
+        at += 1
+    return (count, first)
+
+fn splice(lines: list[str], at: int, removed: int, added: list[str]) -> list[str]:
+    requires at >= 0 and removed >= 0 and at <= lines.len() - removed
+    var out = lines.slice(0, at)
+    out.extend(added)
+    out.extend(lines.slice(at + removed, lines.len()))
+    return out
+
+fn indent_of(line: str) -> str:
+    let text = line.trim()
+    return line.split(text)[0] if text != "" else ""
+
+fn unix(s: str) -> str:
+    return s.replace("\r\n", "\n")
+
+fn without_edge_newlines(s: str) -> str:
+    var out = s
+    while true:
+        match out.strip_prefix("\n"):
+            Some(rest) => out = rest
+            None => break
+    while true:
+        match out.strip_suffix("\n"):
+            Some(rest) => out = rest
+            None => break
+    return out
+
+fn reindent(search: list[str], replace: list[str], matched: list[str]) -> list[str]:
+    for i in range(search.len()):
+        if search[i].trim() == "":
+            continue
+        let written = indent_of(search[i])
+        let actual = indent_of(matched[i])
+        let filled = replace.filter(fn(l): l.trim() != "")
+        if written == actual or filled.is_empty() or indent_of(filled[0]) != written:
+            return replace
+        return replace.map(fn(l): actual + l.strip_prefix(written).unwrap_or(l) if l.trim() != "" else l)
+    return replace
+
+fn loose_replace(text: str, wanted: str, search: str, replace: str) -> Result[str, str]:
+    let lines = text.split("\n")
+    let want = without_edge_newlines(unix(search)).split("\n")
+    if want.all(fn(l): l.trim() == ""):
+        return Err("`search` is blank")
+    let (count, at) = find_block(lines.map(fn(l): l.trim()), want.map(fn(l): l.trim()))
+    if count == 0:
+        return Err(f"`search` text not found in {wanted}; read the file again and copy the text exactly")
+    if count > 1:
+        return Err(f"`search` text matches {count} places in {wanted}; include more surrounding lines so it is unique")
+    let matched = lines.slice(at, at + want.len())
+    var added: list[str] = []
+    if replace != "":
+        let body = unix(replace)
+        let rows = reindent(want, body.strip_suffix("\n").unwrap_or(body).split("\n"), matched)
+        for i in range(rows.len()):
+            let returns = matched[matched.len() - 1].ends_with("\r") if i == rows.len() - 1 else text.contains("\r\n")
+            added.push(rows[i] + "\r" if returns else rows[i])
+    return Ok(splice(lines, at, want.len(), added).join("\n"))
+
+fn replace_in(text: str, wanted: str, search: str, replace: str) -> Result[str, str]:
+    var old = search
+    var new = replace
+    if text.contains("\r\n"):
+        old = unix(search).replace("\n", "\r\n")
+        new = unix(replace).replace("\n", "\r\n")
+    let parts = text.split(old)
+    if parts.len() > 2:
+        return Err(f"`search` text matches {parts.len() - 1} places in {wanted}; include more surrounding lines so it is unique")
+    if parts.len() < 2:
+        return loose_replace(text, wanted, search, replace)
+    let rest = parts[1].split("\n")[0].trim()
+    if not old.contains("\n") and rest != "" and new != old and new.starts_with(old):
+        let head = parts[0].split("\n")
+        let line = head[head.len() - 1] + old + parts[1].split("\n")[0]
+        return Err(f"`search` matches only part of line {head.len()}, which continues after it:\n{line.trim()}\nUse the complete line as `search`.")
+    return Ok(parts[0] + new + parts[1])
+
+fn text_of(file: str, wanted: str) -> Result[str, str]:
+    let bytes = fs.read_bytes(file).map_err(fn(e): config.error_text(e))?
+    let text = bin.lossy_text(bytes)
+    if bytes.contains(0) or bin.from_text(text) != bytes:
+        return Err(f"{wanted} is not a UTF-8 text file")
+    return Ok(text)
+
+fn plan(root: str, wanted: str, search: str, replace: str) -> Result[Change, str]:
+    let file = tools.resolve(root, wanted)?
+    if search == "":
+        if fs.exists(file):
+            return Err(f"{wanted} already exists; to change it, give `search` text copied from the file")
+        return Ok(Change(file=file, before=None, after=replace))
+    let text = text_of(file, wanted)?
+    let after = replace_in(text, wanted, search, replace)?
+    if after == text:
+        return Err("this edit changes nothing")
+    return Ok(Change(file=file, before=Some(text), after=after))
+
+fn write(change: Change) -> Result[(), str]:
+    fs.create_dir_all(path.parent(change.file)).map_err(fn(e): config.error_text(e))?
+    return fs.write_text(change.file, change.after).map_err(fn(e): config.error_text(e))
+
+fn write_logged(l: store.Log, change: Change) -> Result[(), str]:
+    store.snapshot(l.db, l.session, change.file, change.before)?
+    return write(change)

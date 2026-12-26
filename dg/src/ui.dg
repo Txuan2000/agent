@@ -1,0 +1,47 @@
+import outbound
+import std.json
+import std.task
+
+struct Ui:
+    show: fn(json.Value)
+    busy: fn(str)
+    answer: fn(str)
+    approve: fn(str) -> task.Task[bool]
+    advise: fn(outbound.Question) -> task.Task[Option[str]]
+
+fn event(kind: str, fields: list[(str, json.Value)]) -> json.Value:
+    var all = [("kind", json.Value.Str(kind))]
+    all.extend(fields)
+    return json.obj(all)
+
+fn text(s: str) -> json.Value:
+    return json.Value.Str(s)
+
+fn flag(b: bool) -> json.Value:
+    return json.Value.Bool(b)
+
+fn number(n: int) -> json.Value:
+    return json.Value.Num(n.to_float())
+
+fn texts(items: list[str]) -> json.Value:
+    return json.Value.Arr(items.map(fn(s): json.Value.Str(s)))
+
+fn optional(s: Option[str]) -> json.Value:
+    return s.map(fn(t): json.Value.Str(t)).unwrap_or(json.Value.Null)
+
+fn text_at(v: json.Value, key: str) -> str:
+    return json.get(v, key).and_then(fn(x): json.as_str(x)).unwrap_or("")
+
+fn bool_at(v: json.Value, key: str) -> bool:
+    return json.get(v, key).and_then(fn(x): json.as_bool(x)).unwrap_or(false)
+
+fn int_at(v: json.Value, key: str) -> int:
+    let n = json.get(v, key).and_then(fn(x): json.as_num(x)).unwrap_or(0.0)
+    if n >= -1000000000.0 and n <= 1000000000.0:
+        return n.to_int()
+    return 0
+
+fn list_at(v: json.Value, key: str) -> list[str]:
+    match json.get(v, key):
+        Some(json.Value.Arr(items)) => return items.map(fn(x): json.as_str(x).unwrap_or(""))
+        _ => return []

@@ -1,0 +1,153 @@
+import config
+import edit
+import outbound
+import store
+import tools
+import std.bin
+import std.diff
+import std.fs
+
+struct Wanted:
+    file: str
+    search: str
+    replace: str
+
+struct Target:
+    task: str
+    question: outbound.Question
+
+fn relative(root: str, file: str) -> str:
+    return tools.inside(root, file).unwrap_or(tools.slashes(file))
+
+fn changes_of(root: str, undo: store.Undo) -> str:
+    var out = ""
+    for (file, before) in undo.files:
+        let after = bin.lossy_text(fs.read_bytes(file).unwrap_or([]))
+        let old = before.unwrap_or("")
+        if old != after:
+            let name = relative(root, file)
+            out += diff.unified(old, after, name, name, 3)
+    return out
+
+fn request(cfg: config.Config, root: str, secrets: list[str]) -> Result[Target, str]:
+    let db = store.open(cfg.db)?
+    let found = store.changes(db, root, 20)
+    db.close()
+    let recent = found?
+    if recent.is_empty():
+        return Err("no task has changed files in this project yet")
+    for undo in recent:
+        let diffs = changes_of(root, undo)
+        if diffs != "":
+            let question = outbound.prepare("review of the last task's change", question_for(undo.task, tools.clip(diffs, 8000)), secrets, cfg.cloud_mask)?
+            return Ok(Target(task=undo.task, question=question))
+    return Err("the changes of recent tasks are no longer on disk (undone?)")
+
+fn question_for(task: str, diffs: str) -> str:
+    return f"""A small local coding model made the change below for this task. Review it.
+
+Task:
+{task}
+
+Diff:
+{diffs}
+
+Does the change do exactly what the task asks? List anything wrong, missing or unrelated, with file, line and fix. If it is correct, answer with a first line `LGTM`, then one line `LESSON: <one sentence a small model should remember to get similar tasks in this project right the first time, naming the file or pattern>`. The diff shows only files that were changed: if the task may need changes elsewhere (for example "everywhere"), say which text to search for. If it is not correct, after the list give the complete fix as edit blocks against the files as they are now, in exactly this form (SEARCH copied exactly from the current file, unique, a few lines; diff lines start with a ' ', '+' or '-' marker that is not part of the file):
+EDIT path/to/file
+<<<<<<< SEARCH
+exact current lines
+=======
+new lines
+>>>>>>> REPLACE"""
+
+fn edits_in(answer: str) -> list[Wanted]:
+    var out: list[Wanted] = []
+    var file = ""
+    var part = 0
+    var old: list[str] = []
+    var new: list[str] = []
+    for line in answer.lines():
+        let mark = line.trim()
+        if part == 0:
+            match mark.strip_prefix("EDIT "):
+                Some(name) => file = name.replace("`", "").replace("*", "").trim()
+                None =>
+                    if mark == "<<<<<<< SEARCH" and file != "":
+                        part = 1
+                        old = []
+                        new = []
+        elif part == 1:
+            if mark == "=======":
+                part = 2
+            else:
+                old.push(line)
+        elif mark == ">>>>>>> REPLACE":
+            out.push(Wanted(file=file, search=old.join("\n"), replace=new.join("\n")))
+            part = 0
+        else:
+            new.push(line)
+    return out
+
+fn unmarked(text: str) -> str:
+    return text.split("\n").map(fn(l): l.strip_prefix(" ").unwrap_or(l)).join("\n")
+
+fn change_text(text: str, w: Wanted) -> Result[str, str]:
+    match edit.replace_in(text, w.file, w.search, w.replace):
+        Ok(after) => return Ok(after)
+        Err(e) => return edit.replace_in(text, w.file, unmarked(w.search), unmarked(w.replace)).map_err(fn(_): e)
+
+fn position(changes: list[edit.Change], file: str) -> int:
+    ensures result >= -1 and result < changes.len()
+    for i in range(changes.len()):
+        if changes[i].file == file:
+            return i
+    return -1
+
+fn plan(root: str, wanted: list[Wanted]) -> Result[list[edit.Change], str]:
+    var out: list[edit.Change] = []
+    for w in wanted:
+        let file = tools.resolve(root, w.file)?
+        let at = position(out, file)
+        if at >= 0:
+            if w.search == "":
+                return Err(f"{w.file} is created twice")
+            out[at].after = change_text(out[at].after, w)?
+        elif fs.exists(file):
+            if w.search == "":
+                return Err(f"{w.file} already exists")
+            let before = edit.text_of(file, w.file)?
+            out.push(edit.Change(file=file, before=Some(before), after=change_text(before, w)?))
+        elif w.search != "":
+            return Err(f"{w.file} does not exist")
+        else:
+            out.push(edit.Change(file=file, before=None, after=w.replace))
+    let real = out.filter(fn(c): c.before != Some(c.after))
+    if real.is_empty():
+        return Err("they change nothing (SEARCH and REPLACE give the same text)")
+    return Ok(real)
+
+fn apply(cfg: config.Config, root: str, changes: list[edit.Change]) -> Result[list[str], str]:
+    let log = store.begin(cfg.db, root, "/review: apply the reviewer's edits")?
+    var done: list[str] = []
+    var failure = ""
+    for c in changes:
+        match edit.write_logged(log, c):
+            Ok(_) => done.push(relative(root, c.file))
+            Err(e) =>
+                failure = f"{e} (written before it: {done.join(", ")})"
+                break
+    log.db.close()
+    if failure != "":
+        return Err(failure)
+    return Ok(done)
+
+fn lesson_in(answer: str) -> Option[str]:
+    let rows = answer.lines().map(fn(l): l.trim()).filter(fn(l): l != "")
+    if rows.is_empty() or rows[0].replace("*", "").replace("`", "").replace(".", "").replace("!", "").trim().to_lower() != "lgtm":
+        return None
+    for row in rows:
+        let at = row.find("LESSON:").unwrap_or(-1)
+        if at >= 0 and row.slice(0, at).replace("*", "").replace("-", "").trim() == "":
+            let lesson = row.slice(at + 7, row.len()).replace("`", "").replace("**", "").trim()
+            return Some(lesson) if lesson != "" else None
+    return None
