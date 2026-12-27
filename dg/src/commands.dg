@@ -77,11 +77,17 @@ fn config_file(root: str, user: bool) -> Result[str, str]:
         fs.write_text(file, user_template() if user else repo_template()).map_err(fn(e): config.error_text(e))?
     return Ok(file)
 
+fn editor_command(visual: str, plain: str) -> str:
+    for wanted in [visual, plain]:
+        if wanted.trim() != "":
+            return wanted
+    return "nano"
+
 async fn edit_config(root: str, user: bool) -> Result[str, str]:
     let file = config_file(root, user)?
     let shown = config.load(root).unwrap_or(config.defaults())
     while true:
-        let editor = os.env("VISUAL").unwrap_or(os.env("EDITOR").unwrap_or("nano"))
+        let editor = editor_command(os.env("VISUAL").unwrap_or(""), os.env("EDITOR").unwrap_or(""))
         var how = process.launch()
         how.stdin = process.Wiring.Inherit
         how.stdout = process.Wiring.Inherit
@@ -149,6 +155,7 @@ async fn serve(cfg: config.Config, dry_run: bool, force: bool) -> Result[(), str
     let settings = cfg
     let s = (await server.start(settings, force, fn(n): print(n)))?
     print(f"ready in {s.ready_ms / 1000}s at {cfg.server} (log: {s.log}). Ctrl+C to stop.")
+    io.flush()
     let interrupted = rc(false)
     let hit = interrupted
     let child = s.child
@@ -168,11 +175,15 @@ async fn stop_on_signal(hit: Rc[bool], child: process.Child):
 async fn check(cfg: config.Config, root: str) -> Result[(), str]:
     let copy = cfg
     (await model.wait_ready(copy, 5000))?
-    let other = cfg
+    var other = cfg
+    other.context_limit = 0
     let n_ctx = await model.server_context(other)
     print(f"server   {cfg.server} {f"n_ctx={n_ctx}" if not cfg.openai else f"openai-compatible, model {cfg.model}"}")
     print(f"root     {root}")
     print(f"config   code_mode={cfg.code_mode} plan={cfg.plan} auto_plan={cfg.auto_plan} repo_map={cfg.repo_map} retrieval={cfg.retrieval} max_turns={cfg.max_turns} cloud={cfg.cloud} accept_all={cfg.accept_all} read_all={cfg.read_all} allow={cfg.allow.join(", ")}")
+    let refused = config.refused_keys(root)?
+    if not refused.is_empty():
+        print(f"WARN     .agent/config.toml sets {refused.join(", ")}: ignored, only the user config may set it")
     print(f"stack    {project.stacks(root)} | verify {shell.verify_command(cfg, root)} | AGENTS.md {"yes" if project.instructions(root) != "" else "no"}")
     let (limit, compact) = context.limits(cfg.context_limit, cfg.compact_at, n_ctx)
     print(f"context  limit {limit}, compact at {compact} tokens")

@@ -94,11 +94,12 @@ fn instructions(root: str) -> str:
         Ok(file) => return tools.shorten(bin.lossy_text(fs.read_bytes(file).unwrap_or([])).trim(), 6000)
         Err(_) => return ""
 
-fn facts(root: str, with_map: bool) -> str:
-    var out = ""
+fn facts(root: str, checked: str, with_map: bool) -> str:
+    var out = "\n\nProject:"
     let stack = stacks(root)
     if stack != "":
-        out += f"\n\nProject stack: {stack}"
+        out += f"\n- Stack: {stack}"
+    out += f"\n- {checked}"
     let map = repo_map(root, map_budget()) if with_map else ""
     if map != "":
         out += "\n\nRepository map (file: top-level definitions). Use it to choose files before searching:\n" + map.trim()

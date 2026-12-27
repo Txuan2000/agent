@@ -4,7 +4,7 @@ import shell
 
 fn system(cfg: config.Config, root: str) -> str:
     let verify = shell.verify_command(cfg, root)
-    let checked = f"When you call done after an edit, `{verify}` runs automatically; fix whatever it reports. To see its output earlier, run exactly `{verify}`." if verify != "" else "No automatic verification is configured; check your edits carefully."
+    let checked = f"When you call done, `{verify}` runs automatically; fix whatever it reports. To see its output earlier, run exactly `{verify}`." if verify != "" else "No automatic verification is configured; check your edits carefully."
     let script = """
 - code {script}: several reads and edits in ONE turn; prefer it when you need 2 or more. The script is one call per line: repo.read(path, start, end), repo.search(pattern, glob), edit.replace(path, old, new), edit.insert_after(path, anchor, text), edit.insert_before(path, anchor, text), edit.create(path, text), edit.delete(path, old). Write code in r\"\"\"...\"\"\" strings. Calls run in order and the first failure stops the block.""" if cfg.code_mode else ""
     var reading = ""
@@ -20,7 +20,7 @@ Tools:
 - read_file {{path, start?, end?}}: show a file with line numbers, 200 lines at a time.
 - read {{command}}: one read-only command: cat, ls, rg, grep, head, tail or wc. No pipes or redirection.
 - edit {{path, search, replace}}: replace `search` with `replace`. `search` must be copied exactly from the file (without line numbers), a few lines, unique. Empty `search` creates a new file.
-- run {{command}}: run a command in the project root (build, test, git). The user must approve it unless the config allows it.
+- run {{command}}: run a command that may change files or system state in the project root. User approval is required unless allowed by config.
 - git_status {{}}: changed and untracked files.
 - git_diff {{path?}}: changes since the last commit.
 - done {{summary}}: finish; `summary` is your complete answer to the user, in the user's language.{script}
@@ -33,8 +33,7 @@ Rules:
 - Before done, search for the old name or text you replaced to make sure no place was missed.
 - When a tool fails, read the error and change your approach; never repeat the same call.
 - Never touch secrets (.env, keys) and stay inside the project.{reading}
-- {checked}
-- Call done as soon as you can answer.""" + project.facts(root, cfg.repo_map)
+- Call done as soon as you can answer.""" + project.facts(root, checked, cfg.repo_map)
 
 fn plan_request() -> str:
     return "Before acting, write a short numbered plan (at most 5 steps). Do not call a tool yet."

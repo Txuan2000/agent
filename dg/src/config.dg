@@ -274,6 +274,10 @@ fn resolve(t: dict[str, toml.Value], providers: json.Value) -> Result[Config, st
                 cfg.api_key = key_named(toml.get_str(table, "api_key_env").unwrap_or(""))?
     return Ok(cfg)
 
+fn refused_keys(root: str) -> Result[list[str], str]:
+    let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
+    return Ok(user_only().filter(fn(k): repo.contains(k)))
+
 fn load(root: str) -> Result[Config, str]:
     let user = read_table(path.join(user_dir(), "config.toml"))?
     let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?

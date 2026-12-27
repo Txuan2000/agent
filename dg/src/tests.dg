@@ -320,7 +320,7 @@ fn project_facts():
         assert(map.contains(row), row + map)
     assert(not map.contains("notes.txt") and not map.contains(".env"))
     assert(project.repo_map(root, 60).contains("more files not shown"))
-    let facts = project.facts(root, false)
+    let facts = project.facts(root, "checks", false)
     assert(facts.contains("Rust (cargo)") and facts.contains("Use tabs.") and not facts.contains("Repository map"))
 
 @test
@@ -541,6 +541,9 @@ fn scripted(body: str) -> str:
         replies = ["hm", call("read_file", [("path", ui.text("word.txt"))]), done_with("plum\nđường")]
     elif body.contains("fix the word"):
         replies = ["1. read 2. fix", call("read", [("command", ui.text("cat word.txt"))]), change("plum", "pear"), done_with("a"), change("pear", "good"), done_with("b")]
+    elif body.contains("ask for the same command"):
+        for i in range(10):
+            replies.push(call("run", [("command", ui.text("cargo check" if i % 2 == 0 else "make all"))]))
     elif body.contains("go around"):
         replies = [call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", [])]
     return replies[turn] if turn < replies.len() else done_with("out of script")
@@ -610,6 +613,12 @@ async fn whole_tasks():
             let stuck = await agent.ask(circling, place3, [], "go around", mute, stop.fresh())
             match stuck.outcome:
                 agent.Outcome.Failed(why) => assert(why.starts_with("stuck: made the same git_status call 5 times"), why)
+                _ => panic("should be stuck")
+
+            let (begging, refusing, place5) = (cfg, recorder(rc([]), false), root)
+            let denied = await agent.ask(begging, place5, [], "ask for the same command", refusing, stop.fresh())
+            match denied.outcome:
+                agent.Outcome.Failed(why) => assert(why.starts_with("stuck: made the same run call 5 times"), why)
                 _ => panic("should be stuck")
 
             let halt = stop.fresh()
@@ -745,3 +754,15 @@ fn eval_counts_what_the_agent_did():
     assert_eq(eval.read_args(["--only", "py", "--sanity"]).map(fn(a): (a.only, a.flags)), Ok(("py", ["--sanity"])))
     assert(eval.task_in("prompt = \"x\"").is_err())
     assert(eval.summary(eval.Totals(runs=2, passed=1, not_found=1, searches=0, empty=0, reached=[3])).contains("passed 1/2 (50%)"))
+
+@test
+fn refused_repo_keys_are_named():
+    let root = path.join(fixture("refused"), "p")
+    assert(fs.create_dir_all(path.join(root, ".agent")).is_ok())
+    assert(fs.write_text(path.join(root, ".agent/config.toml"), "server = \"http://127.0.0.1:1\"\n[serve]\nctx = 5\n").is_ok())
+    assert_eq(config.refused_keys(root), Ok(["serve"]))
+    assert(fs.remove_all(root).is_ok())
+
+@test
+fn a_blank_editor_setting_is_not_a_command():
+    assert_eq([commands.editor_command("", " "), commands.editor_command("", "vim"), commands.editor_command("code -w", "vim")], ["nano", "vim", "code -w"])

@@ -215,6 +215,9 @@ fn settings(a: Args, root: str, work: str) -> Result[config.Config, str]:
         cfg.api_key = None
         cfg.openai = false
     cfg.accept_all = false
+    if not cfg.openai:
+        cfg.context_limit = 0
+        cfg.compact_at = 0
     cfg.plan = a.flags.contains("--plan")
     cfg.auto_plan = not a.flags.contains("--no-auto-plan")
     cfg.repo_map = not a.flags.contains("--no-repo-map")

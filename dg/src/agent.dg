@@ -471,9 +471,9 @@ async fn work(job: Job, question: str) -> Result[str, str]:
                     progress.implemented = true
                     progress.verified = false
                     seen.clear()
-                elif name == "run" and repeats == 0:
-                    seen.clear()
-                    if out.ok and call == tools.Call.Run(job.verify):
+                elif name == "run" and out.ok:
+                    seen = seen.filter(fn(c): tools.name_of(c) == "run")
+                    if call == tools.Call.Run(job.verify):
                         progress.verified = true
                 job.emit("tool_result", [("tool", ui.text(name)), ("text", ui.text(out.text)), ("is_error", json.Value.Bool(not out.ok))])
                 var text = f"Result of {name}:\n{out.text}"
