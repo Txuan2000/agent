@@ -118,7 +118,7 @@ fn norm(file: str) -> str:
 fn copy_dir(from: str, to: str) -> Result[(), fs.Error]:
     fs.create_dir_all(to)?
     for e in fs.entries(from)?:
-        if ["target", ".git", "node_modules", "eval"].contains(e.name):
+        if ["target", "build", ".git", "node_modules", "eval"].contains(e.name):
             continue
         match e.kind:
             fs.Kind.Dir => copy_dir(path.join(from, e.name), path.join(to, e.name))?

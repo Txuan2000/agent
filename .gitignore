@@ -1,4 +1,4 @@
-/target
+/dg/build
 *.db
 *.db-wal
 *.db-shm
@@ -6,4 +6,3 @@
 eval/repos/
 .claude/settings.local.json
 eval/preflight/logs/
-/dg/build

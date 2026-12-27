@@ -21,7 +21,7 @@
         "localAgent.path": {
           "type": "string",
           "default": "agent",
-          "description": "Path to the agent binary, e.g. D:\\ws\\rust\\target\\release\\agent.exe"
+          "description": "Path to the agent binary, e.g. D:\\ws\\rust\\agent\\dg\\build\\windows-x64\\agent.exe"
         }
       }
     }

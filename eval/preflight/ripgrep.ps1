@@ -25,7 +25,7 @@ Log ("server up; free RAM {0} MB" -f [int]((Get-CimInstance Win32_OperatingSyste
 $env:CARGO_BUILD_JOBS = '4'
 Push-Location $Repo
 $extra = @(); if ($Lessons) { $extra = @('--lessons', (Resolve-Path $Lessons).Path) }
-& "$Repo\target\release\agent-eval.exe" --only $Only --repeat $Repeat --label $Label @extra 2>&1 | ForEach-Object { $s = "$_"; Write-Host $s; Add-Content -Encoding utf8 $Log $s }
+& "$Repo\dg\build\windows-x64\eval.exe" --only $Only --repeat $Repeat --label $Label @extra 2>&1 | ForEach-Object { $s = "$_"; Write-Host $s; Add-Content -Encoding utf8 $Log $s }
 Log "eval exit $LASTEXITCODE"
 Pop-Location
 

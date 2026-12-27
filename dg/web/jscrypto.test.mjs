@@ -1,4 +1,3 @@
-// node crates/relay/web/jscrypto.test.mjs — the pure-JS fallback must match WebCrypto byte for byte.
 import { readFileSync } from "node:fs";
 import { webcrypto as wc } from "node:crypto";
 new Function(readFileSync(new URL("./jscrypto.js", import.meta.url), "utf8"))();

@@ -1,0 +1,4 @@
+source = "../../.."
+prompt = "Mỗi lần đọc file, agent chỉ nên hiển thị 150 dòng thay vì 200. Sửa cả code lẫn phần mô tả công cụ trong system prompt cho khớp."
+check = "grep -A1 'fn window() -> int:' dg/src/tools.dg | grep -q 'return 150$' && grep -q '150 lines' dg/src/prompt.dg && ! grep -q '200 lines' dg/src/prompt.dg && cd dg && dg check src/main.dg"
+target = ["dg/src/tools.dg", "dg/src/prompt.dg"]

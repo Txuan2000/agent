@@ -1,0 +1,4 @@
+source = "../../.."
+prompt = "Giảm số dòng kết quả tối đa mà công cụ tìm kiếm trả về cho model xuống còn 30."
+check = "grep -A1 'fn max_hits() -> int:' dg/src/search.dg | grep -q 'return 30$' && cd dg && dg check src/main.dg"
+target = ["dg/src/search.dg"]

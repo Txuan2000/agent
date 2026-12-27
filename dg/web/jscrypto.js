@@ -1,7 +1,6 @@
 // Pure-JS SHA-256 and AES-256-GCM, used only where WebCrypto (crypto.subtle) is unavailable:
 // browsers hide it on plain-HTTP origins such as a relay on the LAN (http://192.168.x.x).
 // Same wire format as the agent: base64(iv[12] || ciphertext || tag[16]).
-// Checked byte for byte against WebCrypto by crates/relay/web/jscrypto.test.mjs.
 "use strict";
 (function (root) {
   // ---------- SHA-256 ----------

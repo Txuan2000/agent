@@ -1,18 +1,25 @@
 # Local coding agent
 
-Coding agent in Rust on a local model served by llama-server.
+Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.3.
 
 ## Install
 
 ```
-cargo install --path crates/cli --locked     # puts `agent` in ~/.cargo/bin; rerun after every change
+make install     # builds dg/ and copies agent.exe to ~/.cargo/bin; rerun after every change
 ```
 
 ## Make (Windows)
 
-`make help` lists the targets: `install`, `check`, `test`, `eval`, `relay`, `relay-run`, `pi` (static aarch64
-relay + relay.yml via WSL), `android` (`RELAY_HOST=… LAN_HOSTS=…`), `android-install DEVICE=ip:port`, `prune`,
-`clean`. Recipes run in PowerShell; the Pi build runs in WSL.
+`make help` lists the targets: `build`, `install`, `check`, `test`, `verify`, `eval`, `relay`, `relay-run`, `pi` (arm64
+relay, web page and relay.yml), `android` (`RELAY_HOST=… LAN_HOSTS=…`), `android-install DEVICE=ip:port`, `clean`.
+Recipes run in PowerShell. Without make, in `dg/`:
+
+```
+dg build --release                                       # build/windows-x64/agent.exe
+dg build src/relay_main.dg --release -o relay.exe        # add --target linux-arm64 for a Raspberry Pi
+dg test src/tests.dg
+dg verify src/main.dg                                    # proves the functions that carry requires/ensures/invariant
+```
 
 ## Interactive console
 
@@ -24,8 +31,8 @@ Like Claude Code: type a task, follow up in the same conversation (prompt cache 
 `/serve` `/stop` `/status` `/config [user]` `/undo` `/plan on|off|auto` `/clear` `/help` `/exit`. If the model server is
 not running you are asked to start it; a server started here stops when you exit. Ctrl+C cancels the
 running task only. End a line with `\` to continue on the next line. ↑/↓ recall earlier prompts (saved in
-`%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; in Git Bash the console reruns itself under the
-bundled `winpty` to get this (`AGENT_NO_WINPTY=1` disables it). A spinner shows while the model thinks or a
+`%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; Git Bash's own window (mintty) only gets a
+plain mode, so use Windows Terminal. A spinner shows while the model thinks or a
 command runs. Long conversations are summarised automatically at `compact_at` tokens.
 
 ## Asking a cloud advisor (optional, off by default)
@@ -78,9 +85,9 @@ and the answer, approve commands and cloud questions, stop the task, switch the 
 - Set the relay once: `rc_relay = "https://rc.example.com"` (`agent config --user`), or `/rc <url>`.
   `AGENT_RC_NO_BROWSER=1` skips opening the QR page.
 
-**Relay on a Pi** (`deploy/relay/`): `./deploy/relay/build-pi.sh` (WSL/Linux: one ~0.9 MB static aarch64
-binary; nothing else needed on the Pi: no glibc version, Python or Node), next to `relay.yml` in
-`deploy/relay/out/`. Copy that folder to the Pi and run `agent-relay` from it with your own service tooling.
+**Relay on a Pi** (`deploy/relay/`): `make pi` cross-compiles from Windows and fills `deploy/relay/out/` with one arm64
+binary, `relay.yml` and the `web/` folder of the phone page. Copy that folder to the Pi and run `agent-relay` from it with
+your own service tooling; `server.web` in `relay.yml` names another page folder.
 `relay.yml` works like dng-ai-gateway's `gateway.yml`: `server.addr` (default `0.0.0.0:8084`), limits, and
 `android.sha256_cert_fingerprints` (printed by `android/build.sh`, so QR links open the app directly);
 strings may use `${NAME:-default}`, filled from the environment or a `.env` beside it. Put any HTTPS
@@ -93,7 +100,7 @@ entrance you like in front of it (WebSockets must pass through).
 **On the LAN** (no Cloudflare needed): the relay listens on `0.0.0.0:8084`; run `/rc http://<relay-lan-ip>:8084`
 and scan the QR code. Build the app with that host so the link opens in it and plain HTTP is allowed to it
 only: `LAN_HOSTS=192.168.0.104,192.168.0.101 RELAY_HOST=rc.example.com ./android/build.sh`. Without
-WebCrypto (plain HTTP), the page uses `jscrypto.js` (checked against WebCrypto: `node crates/relay/web/jscrypto.test.mjs`).
+WebCrypto (plain HTTP), the page uses `jscrypto.js` (checked against WebCrypto: `node dg/web/jscrypto.test.mjs`).
 
 ## Run the model
 
@@ -147,22 +154,24 @@ editor closes the config is validated and reopened if it is invalid. In VS Code:
 ## CLI
 
 ```
-cargo build --release
-target/release/agent check                     # server, prompt size, tool calls, prompt cache
-target/release/agent run "fix the bug in X"    # asks before running commands not on the allow list
-target/release/agent run "..." --plan          # planning turn first (did not help in eval)
-target/release/agent undo                      # restore files changed by the last session
+agent check                     # server, prompt size, tool calls, prompt cache
+agent run "fix the bug in X"    # asks before running commands not on the allow list
+agent run "..." --plan          # planning turn first (did not help in eval)
+agent undo                      # restore files changed by the last session
 ```
 
 **Accept-all**: `/accept-all on|off` in the REPL, `agent run --accept-all` (same as `--yes`), or
 `accept_all = true` in the user config runs every command without asking (phone approvals too).
 Only the user config can set it: a repo's `.agent/config.toml` cannot.
 
+A repo's own config also cannot set the API key, the advisor command, the allowed commands, the programs to start
+(`[serve]`) or the relay; `agent check` names the keys it ignores. It can name another model server, but your API key
+is then not sent there.
+
 Repo settings (`.agent/config.toml`, all optional, unknown keys rejected; they override the user config):
 
 ```toml
 verify = "npx tsc --noEmit -p src/tsconfig.app.json"  # default: detected; "" disables
-allow = ["git status", "git diff", "ls", "npm run lint"]
 plan = false
 auto_plan = true
 max_turns = 25
@@ -190,34 +199,14 @@ Command palette: **Local Agent: Open** (chat panel, diffs, cancel, undo), **Undo
 ## Eval
 
 ```
-target/release/agent-eval --sanity              # graders fail on the fixture and pass on solution/
-target/release/agent-eval --repeat 2 --label "what changed"
-target/release/agent-eval --only rs-vi --no-repo-map     # A/B a feature on a subset
+cd dg && dg build src/eval.dg --release -o build/windows-x64/eval.exe && cd ..
+dg/build/windows-x64/eval.exe --sanity              # graders fail on the fixture and pass on solution/
+dg/build/windows-x64/eval.exe --repeat 2 --label "what changed"
+dg/build/windows-x64/eval.exe --only dg-vi --no-repo-map     # A/B a feature on a subset
 node vscode/test/protocol.test.js               # editor protocol end to end (needs the server)
 ```
 
 Tasks are `eval/tasks/<name>/{task.toml, repo/, solution/}`; `source = "../../.."` in `task.toml` uses a real
 codebase (this repo) instead of `repo/`. Results append to `eval/results.jsonl`.
+The server is the one in your own config unless `--server` is given.
 Rule: keep a change only if the pass rate, tokens or time improve.
-
-## Dungeon rewrite
-
-`dg/` is the agent, the relay and the eval runner in Dungeon (needs `dg` 0.1.2; Windows). It reads the same config
-files, `agent.db`, lessons and skills as the Rust version, speaks the same `--json` protocol to the VS Code extension
-and the same phone protocol, so either agent works with either relay. In `dg/`:
-
-```
-dg build --release                                       # build/windows-x64/agent.exe
-dg build src/relay_main.dg --release -o relay.exe        # add --target linux-arm64 for a Raspberry Pi
-dg build src/eval.dg --release -o eval.exe               # run from the repo root; --help lists the options
-dg test src/tests.dg
-dg verify src/main.dg                                    # proves the functions that carry requires/ensures/invariant
-```
-
-Differences from the Rust version:
-
-- The relay reads the phone page from the `web` folder next to it (`dg/web`), or from `server.web` in `relay.yml`.
-- A repo's own config cannot set the API key, the advisor command, the allowed commands, the programs to start or the
-  relay. It can name another model server, but your API key is then not sent there.
-- `eval` uses the server of your own config unless `--server` is given.
-- In Git Bash's own window (mintty) the console runs in plain mode; use Windows Terminal for the full one.

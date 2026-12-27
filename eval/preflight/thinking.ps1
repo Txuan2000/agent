@@ -63,7 +63,7 @@ Log "PROBE $(if ($fails) { "FAIL ($fails of 6 bad)" } else { 'PASS' })"
 if (-not $ProbeOnly -and (-not $fails -or $Force)) {
     $env:CARGO_BUILD_JOBS = '4'
     Push-Location $Repo
-    & "$Repo\target\release\agent-eval.exe" --only rgx --repeat 2 --label "ripgrep think after setback (budget $Budget)" 2>&1 | ForEach-Object { $s = "$_"; Write-Host $s; Add-Content -Encoding utf8 $Log $s }
+    & "$Repo\dg\build\windows-x64\eval.exe" --only rgx --repeat 2 --label "ripgrep think after setback (budget $Budget)" 2>&1 | ForEach-Object { $s = "$_"; Write-Host $s; Add-Content -Encoding utf8 $Log $s }
     Log "eval exit $LASTEXITCODE"
     Pop-Location
 } elseif ($fails) { Log 'eval skipped because the probe failed (use -Force to run it anyway)' }
