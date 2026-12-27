@@ -19,22 +19,43 @@ fn has_shell_syntax(command: str) -> bool:
     return false
 
 fn is_plain_git_option(word: str) -> bool:
-    return ["--oneline", "--stat", "--name-only", "--cached", "--staged"].contains(word) or word.slice(1, word.len()).parse_int().is_some()
+    return ["--oneline", "--stat", "--name-only", "--cached", "--staged"].contains(word) or is_count(word)
 
-fn is_allowed(command: str, allow: list[str]) -> bool:
-    let c = command.trim().strip_suffix("2>&1").unwrap_or(command).trim()
-    if has_shell_syntax(c):
-        return false
+fn is_count(word: str) -> bool:
+    return word.len() > 1 and word.len() < 8 and word.starts_with("-") and word.slice(1, word.len()).chars().all(fn(c): c >= '0' and c <= '9')
+
+fn option_value(word: str) -> str:
+    match word.find("="):
+        Some(at) => return word.slice(at + 1, word.len())
+        None => pass
+    let has_path = word.contains("/") or word.contains("..")
+    return word.slice(2, word.len()) if has_path and word.len() > 2 else ""
+
+fn is_safe_argument(root: str, program: str, word: str) -> bool:
+    if not word.starts_with("-"):
+        return word == "." or tools.resolve(root, word).is_ok()
+    if program == "git":
+        return is_plain_git_option(word)
+    let value = option_value(word)
+    return value == "" or value == "." or tools.resolve(root, value).is_ok()
+
+fn trusted_words(root: str, command: str, allow: list[str]) -> Option[list[str]]:
+    let words = command.trim().strip_suffix(" 2>&1").unwrap_or(command).split_whitespace()
+    if words.is_empty() or words.any(fn(w): has_shell_syntax(w)) or command.contains("\n") or command.contains("\r"):
+        return None
     for entry in allow:
-        if c == entry:
-            return true
-        match c.strip_prefix(entry + " "):
-            None => pass
-            Some(rest) =>
-                let risky = rest.split_whitespace().any(fn(w): w.starts_with("-") and not is_plain_git_option(w))
-                if entry != "" and not (entry.starts_with("git") and risky):
-                    return true
-    return false
+        let start = entry.split_whitespace()
+        if start.is_empty() or start.len() > words.len() or words.slice(0, start.len()) != start:
+            continue
+        if words.slice(start.len(), words.len()).all(fn(w): is_safe_argument(root, words[0], w)):
+            return Some(words)
+    return None
+
+fn trusted_script(root: str, command: str, allow: list[str]) -> Option[str]:
+    return trusted_words(root, command, allow).map(fn(words): words.map(fn(w): tools.quoted(w)).join(" "))
+
+fn verify_asks(cfg: config.Config, command: str) -> bool:
+    return cfg.verify_asks or (cfg.verify.is_none() and (command.starts_with("npm ") or command.starts_with("npx ")))
 
 fn bash(cfg: config.Config) -> str:
     let git_bash = "C:\\Program Files\\Git\\bin\\bash.exe"

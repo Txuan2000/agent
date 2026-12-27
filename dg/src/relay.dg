@@ -1,11 +1,15 @@
 import config
 import ui
+import std.base64
+import std.bin
+import std.crypto
 import std.fs
 import std.http
 import std.json
 import std.os
 import std.path
 import std.task
+import std.time
 import std.ws
 import std.yaml
 
@@ -21,10 +25,25 @@ struct Client:
     id: str
     serial: int
     socket: ws.Socket
+    ticket: str
 
 struct Room:
     agent: Option[Client]
     clients: list[Client]
+    owner: str
+    guard: str
+    empty_since: int
+
+struct Join:
+    room: str
+    agent: bool
+    key: str
+    guard: str
+    ticket: str
+
+struct Send:
+    to: str
+    data: json.Value
 
 struct Relay:
     rooms: Rc[dict[str, Room]]
@@ -105,7 +124,10 @@ fn from_places(name: str, dotenv: str) -> str:
     let set = os.env(name).unwrap_or("")
     return set if set != "" else config.dotenv_value(dotenv, name).unwrap_or("")
 
-fn is_room(name: str) -> bool:
+fn reserved_ms() -> int:
+    return 600000
+
+fn is_hash(name: str) -> bool:
     return name.len() == 64 and name.chars().all(fn(c): (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))
 
 fn tell(s: ws.Socket, kind: str, fields: list[(str, json.Value)]) -> bool:
@@ -118,13 +140,75 @@ fn incoming(m: ws.Message) -> json.Value:
         ws.Message.Text(t) => return json.parse(t).unwrap_or(json.Value.Null)
         ws.Message.Binary(_) => return json.Value.Null
 
+fn hashed(secret: str) -> str:
+    return crypto.hex(crypto.sha256(bin.from_text(secret)))
+
+fn knows(secret: str, hash: str) -> bool:
+    return is_hash(secret) and crypto.constant_time_eq(hashed(secret), hash)
+
+fn read_join(v: json.Value) -> Result[Join, str]:
+    let role = ui.text_at(v, "role")
+    let join = Join(room=ui.text_at(v, "room"), agent=role == "agent", key=ui.text_at(v, "key"), guard=ui.text_at(v, "guard"), ticket=ui.text_at(v, "pass"))
+    if ui.text_at(v, "t") != "join" or not is_hash(join.room) or not ["agent", "client"].contains(role):
+        return Err("bad join")
+    if join.agent and not (is_hash(join.key) and is_hash(join.guard)):
+        return Err("this relay needs a newer agent")
+    if not join.agent and not is_hash(join.ticket):
+        return Err("this relay needs a newer page: reload it")
+    return Ok(join)
+
+fn is_client_id(id: str) -> bool:
+    return id.starts_with("c") and id.len() > 1 and id.len() <= 20 and id.slice(1, id.len()).chars().all(fn(c): c >= '0' and c <= '9')
+
+fn read_send(v: json.Value, from_agent: bool) -> Option[Send]:
+    let to = ui.text_at(v, "to")
+    let data = json.get(v, "data").unwrap_or(json.Value.Null)
+    let kind = ui.text_at(data, "kind")
+    let sealed = ui.text_at(data, "v")
+    if ui.text_at(v, "t") != "send" or not (is_client_id(to) if from_agent else to == "agent"):
+        return None
+    if not ["enc", "answer" if from_agent else "offer"].contains(kind) or base64.decode(sealed).map(fn(b): b.len() < 28).unwrap_or(true):
+        return None
+    return Some(Send(to=to, data=ui.event(kind, [("v", ui.text(sealed))])))
+
+fn member(r: Room, id: str) -> Option[Client]:
+    if id == "agent":
+        return r.agent
+    for c in r.clients:
+        if c.id == id:
+            return Some(c)
+    return None
+
+fn is_idle(r: Room) -> bool:
+    return r.agent.is_none() and r.clients.is_empty()
+
+fn sweep(rooms: inout dict[str, Room], now: int, full: bool):
+    var oldest = ""
+    for name in rooms.keys():
+        let room = rooms[name]
+        if not is_idle(room):
+            continue
+        if room.owner == "" or now - room.empty_since >= reserved_ms():
+            let gone = rooms.remove(name)
+        elif oldest == "" or room.empty_since < rooms[oldest].empty_since:
+            oldest = name
+    if full and oldest != "":
+        let evicted = rooms.remove(oldest)
+
 impl Relay:
-    fn join(self, name: str, me: Client) -> Result[(), str]:
+    fn join(self, wanted: Join, me: Client) -> Result[(), str]:
         var rooms = self.rooms.get()
-        if not rooms.contains(name) and rooms.len() >= self.settings.max_rooms:
-            return Err("relay full")
-        var room = rooms[name] if rooms.contains(name) else Room(agent=None, clients=[])
-        if me.id == "agent":
+        let name = wanted.room
+        if not rooms.contains(name):
+            sweep(rooms, time.now_ms(), rooms.len() >= self.settings.max_rooms)
+            if rooms.len() >= self.settings.max_rooms:
+                return Err("relay full")
+        var room = rooms[name] if rooms.contains(name) else Room(agent=None, clients=[], owner="", guard="", empty_since=0)
+        if wanted.agent:
+            if room.owner != "" and not knows(wanted.key, room.owner):
+                return Err("this room belongs to another agent")
+            room.owner = hashed(wanted.key)
+            room.guard = wanted.guard
             let welcomed = tell(me.socket, "joined", [("id", ui.text(me.id))])
             match room.agent:
                 Some(old) =>
@@ -132,10 +216,16 @@ impl Relay:
                     old.socket.close(1000, "replaced")
                 None => pass
             room.agent = Some(me)
+            for c in room.clients.filter(fn(c): not knows(c.ticket, wanted.guard)):
+                let told = tell(c.socket, "error", [("error", ui.text("not allowed in this room"))])
+                c.socket.close(1008, "not allowed")
+            room.clients = room.clients.filter(fn(c): knows(c.ticket, wanted.guard))
             for c in room.clients:
                 let told = tell(c.socket, "agent", [("online", ui.flag(true))])
                 let introduced = tell(me.socket, "peer", [("id", ui.text(c.id))])
         else:
+            if room.guard != "" and not knows(me.ticket, room.guard):
+                return Err("not allowed in this room")
             if room.clients.len() >= self.settings.max_clients:
                 return Err("too many clients in this room")
             let welcomed = tell(me.socket, "joined", [("id", ui.text(me.id))])
@@ -149,18 +239,16 @@ impl Relay:
         self.rooms.set(rooms)
         return Ok(())
 
-    fn forward(self, name: str, from: str, to: str, data: json.Value):
-        if from != "agent" and to != "agent":
-            return
+    fn forward(self, name: str, me: Client, sent: Send):
         let rooms = self.rooms.get()
         if not rooms.contains(name):
             return
         let room = rooms[name]
-        let targets = room.clients.filter(fn(c): c.id == to)
-        let target = room.agent if to == "agent" else Some(targets[0]) if not targets.is_empty() else None
-        match target:
+        if member(room, me.id).map(fn(c): c.serial) != Some(me.serial):
+            return
+        match member(room, sent.to):
             Some(t) =>
-                let sent = tell(t.socket, "msg", [("from", ui.text(from)), ("data", data)])
+                let passed = tell(t.socket, "msg", [("from", ui.text(me.id)), ("data", sent.data)])
             None => pass
 
     fn leave(self, name: str, me: Client):
@@ -173,15 +261,17 @@ impl Relay:
                 room.agent = None
                 for c in room.clients:
                     let told = tell(c.socket, "agent", [("online", ui.flag(false))])
-        else:
+        elif room.clients.any(fn(c): c.serial == me.serial):
             room.clients = room.clients.filter(fn(c): c.serial != me.serial)
             match room.agent:
                 Some(agent) =>
                     let told = tell(agent.socket, "left", [("id", ui.text(me.id))])
                 None => pass
-        if room.agent.is_none() and room.clients.is_empty():
+        if is_idle(room) and room.owner == "":
             let gone = rooms.remove(name)
         else:
+            if is_idle(room):
+                room.empty_since = time.now_ms()
             rooms[name] = room
         self.rooms.set(rooms)
 
@@ -190,42 +280,48 @@ async fn close_silent(s: ws.Socket, joined: Rc[bool]):
     if not joined.get():
         s.close(1008, "no join message")
 
+fn turn_away(s: ws.Socket, why: str):
+    let told = tell(s, "error", [("error", ui.text(why))])
+    s.close(1008, "refused")
+
 async fn serve_peer(relay: Relay, s: ws.Socket):
     let joined = rc(false)
     let (quiet, flag) = (s, joined)
     let watchdog = close_silent(quiet, flag)
     let first = (await s.recv()).map(fn(m): incoming(m)).unwrap_or(json.Value.Null)
     joined.set(true)
-    let name = ui.text_at(first, "room")
-    let role = ui.text_at(first, "role")
-    if ui.text_at(first, "t") != "join" or not is_room(name) or not ["agent", "client"].contains(role):
-        let told = tell(s, "error", [("error", ui.text("bad join"))])
-        return
-    let serial = relay.next.get()
-    relay.next.set(serial + 1)
-    let me = Client(id="agent" if role == "agent" else f"c{serial}", serial=serial, socket=s)
-    match relay.join(name, me):
-        Err(e) =>
-            let told = tell(s, "error", [("error", ui.text(e))])
-            return
-        Ok(_) => pass
+    match read_join(first):
+        Err(e) => turn_away(s, e)
+        Ok(wanted) =>
+            let serial = relay.next.get()
+            relay.next.set(serial + 1)
+            let me = Client(id="agent" if wanted.agent else f"c{serial}", serial=serial, socket=s, ticket=wanted.ticket)
+            match relay.join(wanted, me):
+                Err(e) => turn_away(s, e)
+                Ok(_) =>
+                    let (same, peer) = (relay, me)
+                    await listen(same, wanted.room, peer)
+                    relay.leave(wanted.room, me)
+
+async fn listen(relay: Relay, name: str, me: Client):
     while true:
-        match await s.recv():
-            None => break
+        match await me.socket.recv():
+            None => return
             Some(m) =>
-                let v = incoming(m)
-                if ui.text_at(v, "t") == "send":
-                    relay.forward(name, me.id, ui.text_at(v, "to"), json.get(v, "data").unwrap_or(json.Value.Null))
-    relay.leave(name, me)
+                match read_send(incoming(m), me.id == "agent"):
+                    Some(sent) => relay.forward(name, me, sent)
+                    None =>
+                        turn_away(me.socket, "malformed message")
+                        return
 
 fn page(file: str, kind: str) -> http.Response:
     match fs.read_text(file):
-        Ok(text) => return http.html(200, text) if kind == "html" else script(text)
+        Ok(text) => return served(text, kind)
         Err(_) => return http.text(404, "not found")
 
-fn script(text: str) -> http.Response:
+fn served(text: str, kind: str) -> http.Response:
     var r = http.text(200, text)
-    r.headers = [("Content-Type", "text/javascript; charset=utf-8")]
+    r.headers = [("Content-Type", f"text/{kind}; charset=utf-8"), ("Cache-Control", "no-cache"), ("Referrer-Policy", "no-referrer"), ("X-Frame-Options", "DENY")]
     return r
 
 fn asset_links(fingerprints: list[str]) -> json.Value:
@@ -237,7 +333,7 @@ fn app(settings: Settings) -> http.App:
     let (web, web2, prints) = (settings.web, settings.web, settings.fingerprints)
     var out = http.app()
     out.on("GET", "/", fn(_): page(path.join(web, "index.html"), "html"))
-    out.on("GET", "/jscrypto.js", fn(_): page(path.join(web2, "jscrypto.js"), "js"))
+    out.on("GET", "/jscrypto.js", fn(_): page(path.join(web2, "jscrypto.js"), "javascript"))
     out.on("GET", "/health", fn(_): http.text(200, "ok"))
     out.on("GET", "/.well-known/assetlinks.json", fn(_): http.json(200, asset_links(prints)))
     var limits = ws.options()

@@ -128,10 +128,12 @@ fn plan(root: str, wanted: str, search: str, replace: str) -> Result[Change, str
         return Err("this edit changes nothing")
     return Ok(Change(file=file, before=Some(text), after=after))
 
-fn write(change: Change) -> Result[(), str]:
+fn write(root: str, change: Change) -> Result[(), str]:
+    tools.unmoved(root, change.file)?
     fs.create_dir_all(path.parent(change.file)).map_err(fn(e): config.error_text(e))?
+    tools.unmoved(root, change.file)?
     return fs.write_text(change.file, change.after).map_err(fn(e): config.error_text(e))
 
-fn write_logged(l: store.Log, change: Change) -> Result[(), str]:
+fn write_logged(l: store.Log, root: str, change: Change) -> Result[(), str]:
     store.snapshot(l.db, l.session, change.file, change.before)?
-    return write(change)
+    return write(root, change)

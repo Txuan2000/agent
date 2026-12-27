@@ -45,9 +45,9 @@ fn visible_diff(raw: str) -> str:
     var out: list[str] = []
     var shown = true
     for line in raw.lines():
-        if line.starts_with("diff --git "):
+        if line.starts_with("diff --"):
             let parts = line.split(" b/")
-            let name = parts[parts.len() - 1]
+            let name = line.strip_prefix("diff --cc ").unwrap_or(parts[parts.len() - 1])
             shown = not tools.is_denied(name.strip_suffix("\"").unwrap_or(name))
         if shown:
             out.push(line)

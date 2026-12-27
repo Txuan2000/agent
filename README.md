@@ -78,16 +78,25 @@ and the answer, approve commands and cloud questions, stop the task, switch the 
 - **No open port on your computer.** The agent connects out to an `agent-relay` you host (e.g. on a
   Raspberry Pi behind Cloudflare Tunnel). Phone and agent then open a **WebRTC data channel** (direct P2P;
   STUN: `rc_stun`); when NAT blocks it, messages go through the relay **encrypted end to end**
-  (AES-256-GCM, key from the session token), so the relay only forwards ciphertext.
+  (AES-256-GCM, key from the session token), so the relay only forwards ciphertext. The WebRTC offer and answer are
+  encrypted the same way, and a message that arrives twice is ignored.
+- **The relay checks who joins.** The first agent in a room owns it with a random key; nobody else can take its place,
+  also for 10 minutes after it disconnects. A phone must prove that it has the token. Malformed messages end the
+  connection. An unused QR code expires after 10 minutes.
 - **A new token per `/rc`.** It lives only in the link's `#fragment` (never sent to a server) and in the QR
   code shown on the computer; the relay room is `sha256(token)`. Anyone with the link controls the session
   until `/rc stop`.
+- **What this does not cover:** the relay also serves the page, so a relay you do not control could serve a changed page
+  that steals the token. On plain HTTP (LAN) anyone on the network path can do the same: use HTTPS outside a network you
+  trust. A relay can also hold back a message and deliver it later.
+- **Update the relay together with the agent.** This agent works with an older relay (through the relay only, no P2P);
+  this relay refuses older agents.
 - Set the relay once: `rc_relay = "https://rc.example.com"` (`agent config --user`), or `/rc <url>`.
   `AGENT_RC_NO_BROWSER=1` skips opening the QR page.
 
 **Relay on a Pi** (`deploy/relay/`): `make pi` cross-compiles from Windows and fills `deploy/relay/out/` with one arm64
 binary, `relay.yml` and the `web/` folder of the phone page. Copy that folder to the Pi and run `agent-relay` from it with
-your own service tooling; `server.web` in `relay.yml` names another page folder.
+your own service tooling (64-bit Raspberry Pi OS; `chmod +x agent-relay` after copying); `server.web` in `relay.yml` names another page folder.
 `relay.yml` works like dng-ai-gateway's `gateway.yml`: `server.addr` (default `0.0.0.0:8084`), limits, and
 `android.sha256_cert_fingerprints` (printed by `android/build.sh`, so QR links open the app directly);
 strings may use `${NAME:-default}`, filled from the environment or a `.env` beside it. Put any HTTPS
@@ -164,9 +173,15 @@ agent undo                      # restore files changed by the last session
 `accept_all = true` in the user config runs every command without asking (phone approvals too).
 Only the user config can set it: a repo's `.agent/config.toml` cannot.
 
-A repo's own config also cannot set the API key, the advisor command, the allowed commands, the programs to start
-(`[serve]`) or the relay; `agent check` names the keys it ignores. It can name another model server, but your API key
-is then not sent there.
+A repo's own config may set only the keys listed below; every other setting is ignored, and `agent check` names it. So a
+repo cannot set the API key, the advisor command, the allowed commands, the programs to start (`[serve]`) or the relay.
+It can name another model server: your API key is then not sent there, and if that server is not on this computer, your
+`accept_all`, `read_all` and `read_only_dirs` do not apply in that repo. `cloud_mask` is added to yours. A `verify`
+command from the repo, or an `npm`/`npx` one that was detected, asks before it runs.
+
+**Commands on the allow list** run without asking only when they are plain words: no quotes, variables, pipes or other
+shell syntax, and no path outside the project or to a secret file. Anything else asks, and then runs in bash exactly as shown.
+Building or testing a project runs that project's code (`cargo check`, `pytest`...): do not open a repo you do not trust.
 
 Repo settings (`.agent/config.toml`, all optional, unknown keys rejected; they override the user config):
 
@@ -181,6 +196,7 @@ compact_at = 9000        # default: 3/4 of context_limit; summarises, keeping th
 repo_map = true          # files + top-level definitions in the prompt (2/6 -> 4/6 on real-repo tasks)
 retrieval = "auto"      # FTS5 keyword retrieval runs when the repo map is truncated; use "off" or "on" to override
 server = "http://127.0.0.1:8080"
+# also: provider, model, max_verify_attempts, code_mode, cloud, cloud_mask
 ```
 
 `AGENTS.md` in the repo root is added to the system prompt. Logs and undo data: `%LOCALAPPDATA%\agent\agent.db` (secrets redacted).

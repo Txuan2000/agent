@@ -128,7 +128,7 @@ fn undo(cfg: config.Config, root: str, yes: bool) -> Result[str, str]:
         io.flush()
         if io.read_line().unwrap_or("").trim().to_lower() != "y":
             return Ok("nothing changed")
-    store.restore(change)?
+    store.restore(root, change)?
     return Ok("restored")
 
 fn model_name(cfg: config.Config) -> str:

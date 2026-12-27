@@ -110,6 +110,9 @@ fn partial_summary(reply: str) -> str:
             _ => pass
     return ""
 
+fn quoted(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
 fn slashes(p: str) -> str:
     return p.replace("\\", "/")
 
@@ -124,6 +127,17 @@ fn is_denied(rel: str) -> bool:
         return true
     return [".pem", ".key", ".p12", ".pfx"].any(fn(s): name.ends_with(s))
 
+fn is_reserved_name(name: str) -> bool:
+    let stem = name.to_lower().split(".")[0].trim()
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem):
+        return true
+    return stem.len() > 3 and ["com", "lpt"].contains(stem.slice(0, 3)) and ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "¹", "²", "³"].contains(stem.slice(3, stem.len()))
+
+fn is_plain_name(name: str) -> bool:
+    if name == "" or name == "." or name == ".." or name.ends_with(".") or name.ends_with(" ") or is_reserved_name(name):
+        return false
+    return not name.chars().any(fn(c): c.to_int() < 32 or "<>:\"|?*".contains(f"{c}"))
+
 fn resolve(root: str, wanted: str) -> Result[str, str]:
     let full = slashes(path.join(root, wanted))
     if full.starts_with("//") or full.count(":") > 1:
@@ -133,26 +147,41 @@ fn resolve(root: str, wanted: str) -> Result[str, str]:
     while not fs.exists(existing) and not fs.is_link(existing):
         let name = path.file_name(existing)
         let up = path.parent(existing)
-        if name == "" or name.ends_with(".") or name.ends_with(" ") or up == "" or up == existing:
+        if not is_plain_name(name) or up == "" or up == existing:
             return Err(f"path {wanted} is not allowed")
         missing = "/" + name + missing
         existing = up
+    if is_reserved_name(path.file_name(existing)):
+        return Err(f"path {wanted} is not allowed")
     let real = fs.real_path(existing).map_err(fn(e): config.error_text(e))? + missing.replace("/", "\\")
-    var base = slashes(fs.real_path(root).map_err(fn(e): config.error_text(e))?)
-    if not base.ends_with("/"):
-        base += "/"
-    match slashes(real).strip_prefix(base):
+    match inside(fs.real_path(root).map_err(fn(e): config.error_text(e))?, real):
         None => return Err(f"path {wanted} is outside the project")
         Some(rel) =>
+            if rel == "":
+                return Err(f"path {wanted} is the project folder itself")
             if is_denied(rel):
                 return Err(f"access to {wanted} is blocked (secrets or VCS internals)")
             return Ok(real)
 
+fn parts_of(real: str) -> list[str]:
+    var parts = slashes(real).split("/")
+    while parts.len() > 1 and parts[parts.len() - 1] == "":
+        let last = parts.pop()
+    if parts[0].len() == 2 and parts[0].ends_with(":"):
+        parts[0] = parts[0].to_lower()
+    return parts
+
 fn inside(base: str, real: str) -> Option[str]:
-    var top = slashes(base)
-    if not top.ends_with("/"):
-        top += "/"
-    return slashes(real).strip_prefix(top)
+    let top = parts_of(base)
+    let parts = parts_of(real)
+    if top[0] == "" or parts.len() < top.len() or parts.slice(0, top.len()) != top:
+        return None
+    return Some(parts.slice(top.len(), parts.len()).join("/"))
+
+fn unmoved(root: str, file: str) -> Result[(), str]:
+    if resolve(root, file)? != file:
+        return Err(f"{file} now leads somewhere else")
+    return Ok(())
 
 fn resolve_read(cfg: config.Config, root: str, wanted: str) -> Result[str, str]:
     match resolve(root, wanted):
@@ -168,10 +197,10 @@ fn resolve_read(cfg: config.Config, root: str, wanted: str) -> Result[str, str]:
         return Err(f"access to {wanted} is blocked (secrets or VCS internals)")
     for dir in cfg.read_only_dirs:
         let base = fs.real_path(path.join(root, dir)).unwrap_or("")
-        if base != "" and (real == base or inside(base, real).is_some()):
+        if base != "" and inside(base, real).is_some():
             return Ok(real)
     let home = fs.real_path(root).map_err(fn(e): config.error_text(e))?
-    if cfg.read_all and home.len() > 1 and real.len() > 1 and home.slice(0, 2).to_lower() == real.slice(0, 2).to_lower():
+    if cfg.read_all and parts_of(home)[0].ends_with(":") and parts_of(home)[0] == parts_of(real)[0]:
         return Ok(real)
     return Err(f"path {wanted} is outside the project and the read_only_dirs")
 

@@ -100,8 +100,8 @@ impl Job:
     fn act(self, call: tools.Call) -> task.Task[Output]:
         return act(self, call)
 
-    fn command(self, line: str) -> task.Task[Output]:
-        return run_command(self, line)
+    fn command(self, line: str, script: str) -> task.Task[Output]:
+        return run_command(self, line, script)
 
     fn consult(self, question: str, reason: str) -> task.Task[Option[str]]:
         return consult(self, question, reason)
@@ -125,9 +125,9 @@ impl Job:
         return work(self, question)
 
 async fn allowed(job: Job, command: str) -> bool:
-    if job.cfg.accept_all or shell.is_allowed(command, job.cfg.allow):
+    if job.cfg.accept_all or shell.trusted_script(job.root, command, job.cfg.allow).is_some():
         return true
-    if command == job.verify and not job.cfg.verify_asks:
+    if command == job.verify and not shell.verify_asks(job.cfg, command):
         return true
     let ask = job.screen.approve
     return await ask(command)
@@ -157,7 +157,7 @@ fn save(job: Job, wanted: str, old: str, new: str) -> Output:
     match edit.plan(job.root, wanted, old, new):
         Err(e) => return wrong(e)
         Ok(change) =>
-            match edit.write_logged(job.log, change):
+            match edit.write_logged(job.log, job.root, change):
                 Err(e) => return wrong(e)
                 Ok(_) =>
                     let applied = show_change(job, change, tools.inside(job.root, change.file).unwrap_or(wanted))
@@ -223,9 +223,9 @@ fn run_script(job: Job, source: str) -> Output:
             out.text = tools.clip(out.text, tools.max_output() * 2)
             return out
 
-async fn run_command(job: Job, command: str) -> Output:
+async fn run_command(job: Job, command: str, script: str) -> Output:
     job.busy(f"Running {command}")
-    let ran = await shell.run(job.cfg, job.root, command, job.halt)
+    let ran = await shell.run(job.cfg, job.root, script, job.halt)
     job.busy("")
     match ran:
         Err(e) => return wrong(e)
@@ -249,12 +249,19 @@ async fn act(job: Job, call: tools.Call) -> Output:
                 Ok(found) =>
                     if found.0 == "":
                         return found.1
-                    return await job.command(found.0)
+                    return await job.command(line, found.0)
         tools.Call.Run(line) =>
+            match shell.trusted_script(job.root, line, job.cfg.allow):
+                Some(checked) =>
+                    var got = await job.command(line, checked)
+                    if line.trim().starts_with("git "):
+                        got.text = git.visible_diff(got.text)
+                    return got
+                None => pass
             if not await job.allowed(line):
                 job.emit("denied", [("call", call_json("run", line))])
                 return wrong("The user denied this command. Choose another approach or call done.")
-            return await job.command(line)
+            return await job.command(line, line)
         other => return output_of(look(job, other))
 
 fn call_json(tool: str, command: str) -> json.Value:
@@ -412,7 +419,7 @@ async fn work(job: Job, question: str) -> Result[str, str]:
                 if changed.is_empty() or job.verify == "":
                     job.emit("done", [("summary", ui.text(summary))])
                     return Ok(summary)
-                if cfg.verify_asks and not verify_asked:
+                if shell.verify_asks(cfg, job.verify) and not verify_asked:
                     verify_asked = true
                     if not await job.allowed(job.verify):
                         job.emit("denied", [("call", call_json("run", job.verify))])

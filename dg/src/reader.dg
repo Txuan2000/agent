@@ -103,9 +103,6 @@ fn look(cfg: config.Config, root: str, args: list[str]) -> Result[str, str]:
         out += hits + ("" if hits.ends_with("\n") else "\n")
     return Ok(tools.clip(out, tools.max_output()))
 
-fn quoted(s: str) -> str:
-    return "'" + s.replace("'", "'\\''") + "'"
-
 fn is_plain_option(program: str, word: str) -> bool:
     if ["--lines", "--bytes", "--all", "--human-readable", "--number", "--words"].contains(word):
         return true
@@ -138,7 +135,7 @@ fn prepare(cfg: config.Config, root: str, parts: list[str]) -> Result[str, str]:
                 out.push(parts[i])
                 i += 1
         else:
-            out.push(quoted(tools.slashes(tools.resolve_read(cfg, root, word)?)) if word != "." else ".")
+            out.push(tools.quoted(tools.slashes(tools.resolve_read(cfg, root, word)?)) if word != "." else ".")
             files += 1
     if files == 0 and program != "ls":
         return Err("read command needs a file path (stdin is unavailable)")

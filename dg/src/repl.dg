@@ -153,8 +153,8 @@ impl Repl:
     fn verify(self) -> task.Task[()]:
         return verify(self)
 
-    fn during(self, command: str) -> task.Task[Result[shell.Ran, str]]:
-        return cancellable(self, command)
+    fn during(self, command: str, script: str) -> task.Task[Result[shell.Ran, str]]:
+        return cancellable(self, command, script)
 
     fn show_link(self, link: str):
         match remote.open_page(link):
@@ -341,18 +341,19 @@ async fn verify(r: Repl):
     if command == "":
         r.s.note("no verify command configured: check the change yourself")
         return
-    if cfg.verify_asks and not shell.is_allowed(command, cfg.allow) and not await r.s.permit(command):
+    let trusted = shell.trusted_script(r.root, command, cfg.allow)
+    if shell.verify_asks(cfg, command) and trusted.is_none() and not await r.s.permit(command):
         return
     let shown = r.s
-    match await r.during(command):
+    match await r.during(command, command):
         Ok(ran) => shown.show(ui.event("verify", [("command", ui.text(command)), ("ok", ui.flag(ran.ok)), ("output", ui.text(ran.text))]))
         Err(e) => shown.failure(e)
 
-async fn cancellable(r: Repl, command: str) -> Result[shell.Ran, str]:
+async fn cancellable(r: Repl, command: str, script: str) -> Result[shell.Ran, str]:
     let halt = stop.fresh()
     r.s.begin(halt)
     r.s.set_busy(f"Running {command}")
-    let got = await shell.run(r.cfg.get(), r.root, command, halt)
+    let got = await shell.run(r.cfg.get(), r.root, script, halt)
     r.s.end()
     return got
 
@@ -360,10 +361,11 @@ async fn bash(r: Repl, line: str):
     if line == "":
         r.s.note("usage: /bash <command>")
         return
-    if not shell.is_allowed(line, r.cfg.get().allow) and not await r.s.permit(line):
+    let trusted = shell.trusted_script(r.root, line, r.cfg.get().allow)
+    if trusted.is_none() and not await r.s.permit(line):
         r.s.note("command denied")
         return
-    match await r.during(line):
+    match await r.during(line, trusted.unwrap_or(line)):
         Err(e) => r.s.failure(e)
         Ok(ran) =>
             let output = tools.clip(ran.text, 4000)
@@ -386,7 +388,7 @@ async fn undo(r: Repl):
         Ok(change) =>
             r.s.draw(commands.changed_files(change))
             if await r.s.confirm("Undo the last task's file changes? This overwrites any later changes to these files."):
-                match store.restore(change):
+                match store.restore(r.root, change):
                     Ok(_) => r.s.note("restored")
                     Err(e) => r.s.failure(e)
 
@@ -438,7 +440,7 @@ async fn command(r: Repl, line: str) -> bool:
             let all = lessons.load(r.root)
             for l in all:
                 r.s.out("  - " + terminal.printable(l))
-            r.s.note(lessons.file_of(r.root) if not all.is_empty() else "no lessons yet: an approving /review (LGTM) offers one to save")
+            r.s.note(path.join(r.root, ".agent/lessons.md") if not all.is_empty() else "no lessons yet: an approving /review (LGTM) offers one to save")
         "/skills" =>
             let all = skills.discover(r.root)
             for k in all:
@@ -486,6 +488,8 @@ async fn control(r: Repl, arg: str):
     if arg == "stop":
         r.s.note("● remote control stopped: the link no longer works" if r.end_remote() else "remote control is not running")
         return
+    if r.remote.get().map(fn(phone): phone.stopped.get()).unwrap_or(false):
+        let ended = r.end_remote()
     match r.remote.get():
         Some(phone) =>
             r.s.out(f"  {r.s.green("●")} remote control: {phone.status.get()}")

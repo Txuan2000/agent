@@ -62,8 +62,11 @@ fn known_keys() -> list[str]:
 fn serve_keys() -> list[str]:
     return ["bin", "model", "device", "gpu_layers", "ctx", "parallel", "flash_attn", "kv_cache", "cache_ram_mb", "mmap", "ctx_checkpoints", "extra"]
 
-fn user_only() -> list[str]:
-    return ["api_key_env", "allow", "accept_all", "bash", "read_only_dirs", "read_all", "advisor", "advisor_cmd", "rc_relay", "rc_stun", "serve"]
+fn repo_keys() -> list[str]:
+    return ["server", "provider", "model", "verify", "plan", "auto_plan", "max_turns", "max_verify_attempts", "run_timeout_secs", "context_limit", "compact_at", "repo_map", "code_mode", "retrieval", "cloud", "cloud_mask"]
+
+fn trusted_only_with_own_server() -> list[str]:
+    return ["read_only_dirs", "read_all", "accept_all"]
 
 fn error_text(e: fs.Error) -> str:
     match e:
@@ -95,13 +98,28 @@ fn read_table(file: str) -> Result[dict[str, toml.Value], str]:
         Ok(toml.Value.Table(t)) => return Ok(t)
         Ok(_) => return Ok({})
 
+fn server_in(t: dict[str, toml.Value]) -> str:
+    return base_url(toml.get_str(toml.Value.Table(t), "server").unwrap_or(defaults().server))
+
+fn joined_lists(a: toml.Value, b: toml.Value) -> toml.Value:
+    match (a, b):
+        (toml.Value.Arr(first), toml.Value.Arr(second)) =>
+            var all = first
+            all.extend(second)
+            return toml.Value.Arr(all)
+        _ => return b
+
 fn overlay(user: dict[str, toml.Value], repo: dict[str, toml.Value]) -> dict[str, toml.Value]:
     var out = user
-    if repo.contains("server"):
+    if repo.contains("server") and server_in(repo) != server_in(user):
         let dropped = out.remove("api_key_env")
+        if not is_loopback(server_in(repo)):
+            for key in trusted_only_with_own_server():
+                let withheld = out.remove(key)
     for key in repo:
-        if not user_only().contains(key):
-            out[key] = repo[key]
+        if not repo_keys().contains(key):
+            continue
+        out[key] = joined_lists(user[key], repo[key]) if key == "cloud_mask" and user.contains(key) else repo[key]
     return out
 
 fn dotenv_value(text: str, name: str) -> Option[str]:
@@ -138,6 +156,8 @@ fn key_named(name: str) -> Result[Option[str], str]:
 fn is_loopback(url: str) -> bool:
     let parts = url.split("://")
     let authority = parts[parts.len() - 1].split("/")[0]
+    if authority.contains("@") or authority.contains("\\"):
+        return false
     if authority.starts_with("["):
         return authority.starts_with("[::1]")
     return ["127.0.0.1", "localhost"].contains(authority.split(":")[0])
@@ -266,6 +286,10 @@ fn resolve(t: dict[str, toml.Value], providers: json.Value) -> Result[Config, st
         Some(found) => cfg = with_provider(cfg, found, cfg.named)?
         None =>
             cfg.server = base_url(toml.get_str(table, "server").unwrap_or(cfg.server))
+            if not cfg.server.starts_with("http://") and not cfg.server.starts_with("https://"):
+                return Err("`server` must start with http:// or https://")
+            if cfg.server.split("://")[1].split("/")[0].contains("@"):
+                return Err("`server` must not contain a user name or password")
             cfg.openai = not is_loopback(cfg.server)
             match toml.get_str(table, "provider"):
                 Some(p) => cfg.openai = p == "openai"
@@ -276,11 +300,12 @@ fn resolve(t: dict[str, toml.Value], providers: json.Value) -> Result[Config, st
 
 fn refused_keys(root: str) -> Result[list[str], str]:
     let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
-    return Ok(user_only().filter(fn(k): repo.contains(k)))
+    return Ok(known_keys().filter(fn(k): repo.contains(k) and not repo_keys().contains(k)))
 
 fn load(root: str) -> Result[Config, str]:
     let user = read_table(path.join(user_dir(), "config.toml"))?
     let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
+    unknown_key(repo, known_keys())?
     var cfg = resolve(overlay(user, repo), load_providers())?
     cfg.verify_asks = repo.contains("verify")
     return Ok(cfg)

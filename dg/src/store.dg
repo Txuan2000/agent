@@ -1,4 +1,5 @@
 import config
+import tools
 import std.fs
 import std.json
 import std.path
@@ -101,10 +102,14 @@ fn last_change(db: sqlite.Db, root: str) -> Result[Undo, str]:
         return Err(f"no task has changed files in {root}")
     return Ok(found[0])
 
-fn restore(undo: Undo) -> Result[(), str]:
+fn restore(root: str, undo: Undo) -> Result[(), str]:
+    for (file, _) in undo.files:
+        tools.unmoved(root, file)?
     for (file, before) in undo.files:
         match before:
-            Some(text) => fs.write_text(file, text).map_err(fn(e): config.error_text(e))?
+            Some(text) =>
+                fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+                fs.write_text(file, text).map_err(fn(e): config.error_text(e))?
             None =>
                 if fs.exists(file):
                     fs.remove(file).map_err(fn(e): config.error_text(e))?

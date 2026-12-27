@@ -10,32 +10,44 @@ const readline = require('readline');
  *          advise?: (req: {reason: string, prompt: string, redactions: number, masked: number}) => Promise<string|null>}} o
  */
 function startRun(o) {
-  const child = spawn(o.bin, ['run', o.task, '--json'], { cwd: o.cwd, windowsHide: true });
+  const onWindows = process.platform === 'win32';
+  const child = spawn(o.bin, ['run', o.task, '--json'], { cwd: o.cwd, windowsHide: true, detached: !onWindows });
+  let over = false;
+  const finish = (code) => { if (!over) { over = true; o.onClose(code); } };
+  const reply = (answer) => { if (!over && child.stdin.writable) child.stdin.write(JSON.stringify(answer) + '\n'); };
+  child.stdin.on('error', () => {});
   readline.createInterface({ input: child.stdout }).on('line', async (line) => {
     let e;
     try { e = JSON.parse(line); } catch { return o.onLog(line); }
     if (e.kind === 'approve_request') {
       let ok = false;
-      try { ok = await o.approve(e.call); } finally { child.stdin.write(JSON.stringify({ approve: ok }) + '\n'); }
+      try { ok = await o.approve(e.call); } finally { reply({ approve: ok }); }
       return;
     }
     if (e.kind === 'advisor_request') {
       // the agent waits for exactly one reply line; null = not sent
       let advice = null;
-      try { advice = o.advise ? await o.advise(e) : null; } finally { child.stdin.write(JSON.stringify({ advice }) + '\n'); }
+      try { advice = o.advise ? await o.advise(e) : null; } finally { reply({ advice }); }
       return;
     }
     o.onEvent(e);
   });
   readline.createInterface({ input: child.stderr }).on('line', o.onLog);
-  child.on('error', (err) => { o.onLog(`cannot start ${o.bin}: ${err.message}`); o.onClose(null); });
-  child.on('close', (code) => o.onClose(code));
+  child.on('error', (err) => { o.onLog(`cannot start ${o.bin}: ${err.message}`); finish(null); });
+  child.on('close', finish);
   return {
     child,
-    // the agent runs bash children; kill the whole tree so nothing keeps running
     cancel() {
-      if (process.platform === 'win32') spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true });
-      else child.kill('SIGINT');
+      if (over || child.pid === undefined || child.exitCode !== null) return;
+      if (onWindows) {
+        const killer = spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true });
+        killer.on('error', () => child.kill());
+        killer.on('close', (code) => { if (code !== 0) child.kill(); });
+        return;
+      }
+      const signalGroup = (signal) => { try { process.kill(-child.pid, signal); } catch { child.kill(signal); } };
+      signalGroup('SIGINT');
+      setTimeout(() => signalGroup('SIGKILL'), o.killAfterMs ?? 3000).unref();
     },
   };
 }

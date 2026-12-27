@@ -93,7 +93,7 @@ const enc = new TextEncoder(), dec = new TextDecoder();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const b64 = (buf) => { let s = ""; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-let ws, key, room, pc, dc, agentOnline = false, retry = 1000, relayOk = false;
+let ws, key, room, pass, pc, dc, agentOnline = false, retry = 1000, relayOk = false;
 let running = false;      // one button: Stop while a task runs (and the box is empty), else Send
 let queue = [];
 const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
@@ -152,6 +152,7 @@ let rawKey;
 async function digest(bytes) { return subtle ? new Uint8Array(await subtle.digest("SHA-256", bytes)) : jscrypto.sha256(bytes); }
 async function setupCrypto() {
   room = hex(await digest(enc.encode(token)));
+  pass = hex(await digest(enc.encode("agent-rc-join:" + token)));
   rawKey = await digest(enc.encode("agent-rc-key:" + token));
   if (subtle) key = await subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
@@ -161,9 +162,13 @@ async function seal(text) {
   const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
   return b64(out);
 }
+const usedNonces = new Set();
 async function unseal(s) {
   const buf = unb64(s), iv = buf.slice(0, 12), ct = buf.slice(12);
-  return dec.decode(subtle ? await subtle.decrypt({ name: "AES-GCM", iv }, key, ct) : jscrypto.gcmDecrypt(rawKey, iv, ct));
+  const text = dec.decode(subtle ? await subtle.decrypt({ name: "AES-GCM", iv }, key, ct) : jscrypto.gcmDecrypt(rawKey, iv, ct));
+  if (usedNonces.has(hex(iv))) throw new Error("replayed message");
+  usedNonces.add(hex(iv));
+  return text;
 }
 
 // ---- transport: data channel when open (P2P), otherwise encrypted through the relay ----
@@ -185,13 +190,13 @@ async function startP2P() {
   pc.onconnectionstatechange = () => showPath();
   await pc.setLocalDescription(await pc.createOffer());
   await new Promise((res) => { if (pc.iceGatheringState === "complete") return res(); const t = setTimeout(res, 3000); pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); } }; });
-  relaySend({ kind: "offer", sdp: pc.localDescription });
+  relaySend({ kind: "offer", v: await seal(JSON.stringify(pc.localDescription)) });
 }
 
 function connect() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   ws = new WebSocket(`${proto}//${location.host}/ws`);
-  ws.onopen = () => { retry = 1000; ws.send(JSON.stringify({ t: "join", room, role: "client" })); };
+  ws.onopen = () => { retry = 1000; ws.send(JSON.stringify({ t: "join", room, role: "client", pass })); };
   ws.onclose = () => { relayOk = false; showPath(); setTimeout(connect, retry); retry = Math.min(retry * 2, 15000); };
   ws.onmessage = async (e) => {
     const m = JSON.parse(e.data);
@@ -204,7 +209,7 @@ function connect() {
       else { setPath("agent offline", "bad"); if ($("hint")) $("hint").textContent = "Agent chưa bật /rc, hoặc mã QR đã cũ: chạy /rc trên máy và quét mã mới."; }
     } else if (m.t === "msg") {
       const d = m.data || {};
-      if (d.kind === "answer") await pc?.setRemoteDescription(d.sdp);
+      if (d.kind === "answer") { try { await pc?.setRemoteDescription(JSON.parse(await unseal(d.v))); } catch {} }
       else if (d.kind === "enc") { try { onApp(await unseal(d.v)); } catch { el("note", "Không giải mã được: token không khớp?"); } }
     } else if (m.t === "error") el("note", "relay: " + esc(m.error));
   };

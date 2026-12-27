@@ -131,7 +131,7 @@ fn apply(cfg: config.Config, root: str, changes: list[edit.Change]) -> Result[li
     var done: list[str] = []
     var failure = ""
     for c in changes:
-        match edit.write_logged(log, c):
+        match edit.write_logged(log, root, c):
             Ok(_) => done.push(relative(root, c.file))
             Err(e) =>
                 failure = f"{e} (written before it: {done.join(", ")})"

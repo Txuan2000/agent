@@ -32,6 +32,8 @@ struct Remote:
     link: str
     stun: list[str]
     token: Rc[str]
+    key: str
+    seen: Rc[dict[str, bool]]
     socket: Rc[Option[ws.Socket]]
     phones: Rc[list[Phone]]
     backlog: Rc[list[str]]
@@ -52,6 +54,21 @@ fn room_for(token: str) -> str:
 
 fn key_for(token: str) -> list[u8]:
     return crypto.sha256(bin.from_text("agent-rc-key:" + token))
+
+fn pass_for(token: str) -> str:
+    return crypto.hex(crypto.sha256(bin.from_text("agent-rc-join:" + token)))
+
+fn guard_for(token: str) -> str:
+    return crypto.hex(crypto.sha256(bin.from_text(pass_for(token))))
+
+fn join_message(token: str, key: str) -> ws.Message:
+    return ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(room_for(token))), ("role", ui.text("agent")), ("key", ui.text(key)), ("guard", ui.text(guard_for(token)))])))
+
+fn max_seen() -> int:
+    return 100000
+
+fn mark_seen(all: inout dict[str, bool], nonce: str):
+    all[nonce] = true
 
 fn encrypt(token: str, text: str) -> str:
     var sealed = random.secure_bytes(12)
@@ -111,6 +128,14 @@ impl Remote:
     fn seal_to(self, s: ws.Socket, id: str, text: str) -> bool:
         return s.send(relay_message(id, ui.event("enc", [("v", ui.text(encrypt(self.token.get(), text)))])))
 
+    fn open(self, sealed: str) -> Option[str]:
+        let text = decrypt(self.token.get(), sealed)?
+        let nonce = crypto.hex(base64.decode(sealed)?.slice(0, 12))
+        if self.seen.get().contains(nonce) or self.seen.get().len() >= max_seen():
+            return None
+        self.seen.update(fn(all: inout dict[str, bool]): mark_seen(all, nonce))
+        return Some(text)
+
     fn resolve(self, id: int, ok: Option[bool]):
         var pending = self.pending.get()
         match pending.remove(id):
@@ -166,6 +191,7 @@ impl Remote:
                     if self.seal_to(s, id, message("rekey", [("t", ui.text(fresh))])):
                         self.paired.set(true)
                         self.token.set(fresh)
+                        self.seen.set({})
                         self.lines.send(terminal.Input.Paired)
                         return true
                     return false
@@ -233,16 +259,28 @@ async fn ask(r: Remote, what: str, fields: list[(str, json.Value)]) -> Option[bo
     r.publish_transient(message("approval_closed", [("id", ui.number(id)), ("ok", ok.map(fn(b): ui.flag(b)).unwrap_or(json.Value.Null))]))
     return ok
 
+async fn pairing_window(r: Remote, ms: int):
+    await task.sleep_ms(ms)
+    if not r.paired.get() and not r.stopped.get():
+        r.stop()
+        r.status.set("the QR code expired before a phone used it")
+
 async fn answer(r: Remote, s: ws.Socket, id: str, offer: str):
+    let token = r.token.get()
     var opt = webrtc.options()
     opt.stun = r.stun
     match await webrtc.answer(offer, opt):
         Err(_) => pass
         Ok(peer) =>
             let kept = peer
+            for old in r.phones.get().filter(fn(p): p.id == id):
+                match old.peer:
+                    Some(stale) => await stale.close()
+                    None => pass
             r.change(id, fn(p): Phone(id=p.id, hello=p.hello, peer=Some(kept), channel=None))
-            let sdp = json.obj([("type", ui.text("answer")), ("sdp", ui.text(peer.sdp))])
-            if not s.send(relay_message(id, ui.event("answer", [("sdp", sdp)]))):
+            let sdp = json.to_str(json.obj([("type", ui.text("answer")), ("sdp", ui.text(peer.sdp))]))
+            let still_here = r.token.get() == token and r.phones.get().any(fn(p): p.id == id)
+            if not still_here or not s.send(relay_message(id, ui.event("answer", [("v", ui.text(encrypt(token, sdp)))]))):
                 await peer.close()
                 return
             while true:
@@ -250,6 +288,8 @@ async fn answer(r: Remote, s: ws.Socket, id: str, offer: str):
                     None => break
                     Some(webrtc.Event.Opened(channel, _)) => r.change(id, fn(p): on_channel(p, Some(channel)))
                     Some(webrtc.Event.Text(_, text)) =>
+                        if r.token.get() != token:
+                            break
                         if r.from_phone(s, id, text):
                             s.close(1000, "paired")
                     Some(webrtc.Event.ChannelClosed(_)) => r.change(id, fn(p): on_channel(p, None))
@@ -270,10 +310,8 @@ async fn deliver(r: Remote, rx: owned thread.Receiver[(str, str)]):
                     None => pass
 
 async fn talk(r: Remote, s: ws.Socket):
-    r.socket.set(Some(s))
     r.refused.set("")
-    r.note()
-    let joined = s.send(ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(room_for(r.token.get()))), ("role", ui.text("agent"))]))))
+    let asked = s.send(join_message(r.token.get(), r.key))
     while not r.stopped.get():
         match await s.recv():
             None => break
@@ -281,20 +319,24 @@ async fn talk(r: Remote, s: ws.Socket):
             Some(ws.Message.Text(raw)) =>
                 let v = json.parse(raw).unwrap_or(json.Value.Null)
                 match ui.text_at(v, "t"):
+                    "joined" =>
+                        r.socket.set(Some(s))
+                        r.note()
                     "peer" => r.phones.update(fn(all: inout list[Phone]): all.push(Phone(id=ui.text_at(v, "id"), hello=false, peer=None, channel=None)))
                     "left" => r.drop_phone(ui.text_at(v, "id"))
-                    "error" => r.status.set("relay: " + ui.text_at(v, "error"))
+                    "error" =>
+                        r.refused.set(ui.text_at(v, "error"))
+                        r.status.set("relay: " + ui.text_at(v, "error"))
                     "msg" =>
                         let from = ui.text_at(v, "from")
                         let data = json.get(v, "data").unwrap_or(json.Value.Null)
-                        if ui.text_at(data, "kind") == "offer":
-                            let answering = r.begin_answer(s, from, ui.text_at(json.get(data, "sdp").unwrap_or(json.Value.Null), "sdp"))
-                        elif ui.text_at(data, "kind") == "enc":
-                            match decrypt(r.token.get(), ui.text_at(data, "v")):
-                                Some(text) =>
-                                    if r.from_phone(s, from, text):
-                                        break
-                                None => pass
+                        match r.open(ui.text_at(data, "v")):
+                            Some(text) =>
+                                if ui.text_at(data, "kind") == "offer" and r.paired.get():
+                                    let answering = r.begin_answer(s, from, ui.text_at(json.parse(text).unwrap_or(json.Value.Null), "sdp"))
+                                elif ui.text_at(data, "kind") == "enc" and r.from_phone(s, from, text):
+                                    break
+                            None => pass
                     _ => pass
     r.socket.set(None)
     s.close(1000, "")
@@ -318,7 +360,7 @@ async fn session(r: Remote):
                 if r.token.get() != token:
                     r.status.set("paired; waiting for the phone to reconnect")
                     continue
-                r.status.set("relay connection lost; reconnecting")
+                r.status.set("relay connection lost; reconnecting" if r.refused.get() == "" else "relay: " + r.refused.get())
                 await task.sleep_ms(1000)
 
 async fn start(relay: str, stun: list[str], lines: thread.Sender[terminal.Input], cancel: owned fn()) -> Result[Remote, str]:
@@ -328,12 +370,14 @@ async fn start(relay: str, stun: list[str], lines: thread.Sender[terminal.Input]
     let token = crypto.hex(random.secure_bytes(20))
     let (tx, rx) = thread.channel[(str, str)]()
     let servers = stun if not stun.is_empty() else ["stun.cloudflare.com:3478", "stun.l.google.com:19302"]
-    let r = Remote(base=base, link=f"{base}/#t={token}", stun=servers, token=rc(token), socket=rc(None), phones=rc([]), backlog=rc([]), queue=rc([]), pending=rc({}), next=rc(1), status=rc("connecting to the relay"), models=rc(""), paired=rc(false), stopped=rc(false), refused=rc(""), outbox=tx, lines=lines, cancel=cancel)
+    let r = Remote(base=base, link=f"{base}/#t={token}", stun=servers, token=rc(token), key=crypto.hex(random.secure_bytes(32)), seen=rc({}), socket=rc(None), phones=rc([]), backlog=rc([]), queue=rc([]), pending=rc({}), next=rc(1), status=rc("connecting to the relay"), models=rc(""), paired=rc(false), stopped=rc(false), refused=rc(""), outbox=tx, lines=lines, cancel=cancel)
     let (running, sending) = (r, r)
     let loop = session(running)
     let sender = deliver(sending, rx)
     for i in range(100):
         if r.socket.get().is_some():
+            let unused = r
+            let closing = pairing_window(unused, 600000)
             return Ok(r)
         if r.refused.get() != "":
             break
@@ -433,7 +477,7 @@ p{{margin:0;font-size:14px;color:#dfe5f5}}
 <h1>Scan with the phone</h1>
 <div class="qr">{code.to_svg()}</div>
 <code>{link}</code>
-<p>The first phone that opens this link controls the agent until you run <b>/rc stop</b>. This page disappears once a phone is paired.</p>
+<p>The first phone that opens this link controls the agent until you run <b>/rc stop</b>. This page disappears once a phone is paired; the code expires after 10 minutes.</p>
 </main>
 </body>
 </html>

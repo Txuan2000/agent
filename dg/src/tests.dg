@@ -95,7 +95,7 @@ fn job_for(cfg: config.Config, root: str, question: str) -> agent.Job:
         Ok(log) => return agent.Job(cfg=cfg, root=root, verify="", screen=recorder(rc([]), false), halt=stop.fresh(), log=log, msgs=rc([]))
 
 fn undone(cfg: config.Config, root: str) -> Result[(), str]:
-    return store.restore(commands.last_change(cfg, root)?)
+    return store.restore(root, commands.last_change(cfg, root)?)
 
 fn kinds(seen: Rc[list[json.Value]]) -> str:
     return seen.get().map(fn(e): ui.text_at(e, "kind")).join(" ")
@@ -214,7 +214,7 @@ async fn edit_then_undo():
                 Ok(change) =>
                     assert_eq(change.task, "my task token=[REDACTED]")
                     assert_eq(change.files.len(), 2)
-                    assert(store.restore(change).is_ok())
+                    assert(store.restore(root, change).is_ok())
             assert(store.last_change(db, "C:/elsewhere").is_err())
             db.close()
     assert_eq(fs.read_bytes(path.join(root, "a.txt")).unwrap_or([]), bin.from_text(original))
@@ -229,10 +229,11 @@ fn secrets_are_redacted():
 @test
 fn commands_that_run_without_asking():
     let allow = ["git diff", "git log", "cargo test", "pwd"]
+    let root = fixture("test-allow")
     for command in ["git diff", " git diff src/a.rs ", "git log --oneline -5", "cargo test --workspace", "pwd"]:
-        assert(shell.is_allowed(command, allow), command)
+        assert(shell.trusted_script(root, command, allow).is_some(), command)
     for command in ["", "git", "git difftool", "rm -rf x", "git diff; rm x", "git diff && rm x", "git diff | sh", "git diff $(rm x)", "git diff `rm x`", "git diff\nrm x", "git diff > a", "git diff --output=a", "git diff --outp a", "git diff --no-index a b", "git diff \"--output=a\"", "git diff {--output=a,}", "git diff \\--output=a", "pwd *", "cargo testing"]:
-        assert(not shell.is_allowed(command, allow), command)
+        assert(not shell.trusted_script(root, command, allow).is_some(), command)
 
 async fn stop_later(halt: stop.Stop, ms: int):
     await task.sleep_ms(ms)
@@ -676,7 +677,7 @@ fn hears(s: ws.Socket, token: str, kind: str) -> task.Task[json.Value]:
     return phone_reads(s, token, kind)
 
 fn enters(s: ws.Socket, token: str):
-    let sent = s.send(ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(remote.room_for(token))), ("role", ui.text("client"))]))))
+    let sent = s.send(ws.Message.Text(json.to_str(json.obj([("t", ui.text("join")), ("room", ui.text(remote.room_for(token))), ("role", ui.text("client")), ("pass", ui.text(remote.pass_for(token)))]))))
 
 async fn pairs(s: ws.Socket, token: str, out: Rc[str]):
     enters(s, token)
@@ -766,3 +767,305 @@ fn refused_repo_keys_are_named():
 @test
 fn a_blank_editor_setting_is_not_a_command():
     assert_eq([commands.editor_command("", " "), commands.editor_command("", "vim"), commands.editor_command("code -w", "vim")], ["nano", "vim", "code -w"])
+
+fn hash_of(text: str) -> str:
+    return relay.hashed(text)
+
+fn join_text(room: str, role: str, fields: list[(str, str)]) -> str:
+    var all = [("t", ui.text("join")), ("room", ui.text(room)), ("role", ui.text(role))]
+    all.extend(fields.map(fn(f): (f.0, ui.text(f.1))))
+    return json.to_str(json.obj(all))
+
+fn as_agent(token: str, key: str) -> str:
+    return join_text(remote.room_for(token), "agent", [("key", hash_of(key)), ("guard", remote.guard_for(token))])
+
+fn as_client(token: str, known: str) -> str:
+    return join_text(remote.room_for(token), "client", [("pass", remote.pass_for(known))])
+
+fn send_text(to: str, kind: str, v: str) -> str:
+    return f"{{\"t\":\"send\",\"to\":\"{to}\",\"data\":{{\"kind\":\"{kind}\",\"v\":\"{v}\",\"extra\":1}}}}"
+
+struct Talker:
+    heard: Rc[list[str]]
+    socket: Rc[Option[ws.Socket]]
+    over: Rc[bool]
+
+async fn listens(s: ws.Socket, me: Talker, first: str):
+    me.socket.set(Some(s))
+    let sent = s.send(ws.Message.Text(first))
+    while true:
+        match await s.recv():
+            None => return
+            Some(m) =>
+                let v = relay.incoming(m)
+                let kind = ui.text_at(v, "t")
+                let more = ui.text_at(v, "error") + ui.text_at(v, "id") + ui.text_at(v, "from") if kind != "agent" else f"{ui.bool_at(v, "online")}"
+                me.heard.update(fn(l: inout list[str]): l.push(f"{kind} {more}{"" if kind != "msg" else " " + json.to_str(json.get(v, "data").unwrap_or(json.Value.Null))}"))
+
+async fn connects(url: str, me: Talker, first: str):
+    let other = me
+    let ended = await fetch.websocket(fetch.request("GET", url), ws.options(), fn(s): listens(s, other, first))
+    me.over.set(true)
+
+impl Talker:
+    fn says(self, text: str):
+        match self.socket.get():
+            Some(s) =>
+                let sent = s.send(ws.Message.Text(text))
+            None => panic("not connected")
+
+    fn hears(self, wanted: str) -> task.Task[()]:
+        return expects(self, wanted)
+
+    fn leaves(self) -> task.Task[()]:
+        return closes(self)
+
+async fn expects(me: Talker, wanted: str):
+    for i in range(300):
+        if me.heard.get().any(fn(l): l.contains(wanted)):
+            return
+        await task.sleep_ms(10)
+    panic(f"never heard `{wanted}`: {me.heard.get().join(" | ")}")
+
+async fn closes(me: Talker):
+    match me.socket.get():
+        Some(s) => s.close(1000, "")
+        None => pass
+    await ends(me)
+
+async fn ends(me: Talker):
+    for i in range(300):
+        if me.over.get():
+            return
+        await task.sleep_ms(10)
+    panic(f"still connected: {me.heard.get().join(" | ")}")
+
+struct Dial:
+    url: str
+
+impl Dial:
+    fn call(self, first: str) -> task.Task[Talker]:
+        return talker(self.url, first)
+
+async fn talker(url: str, first: str) -> Talker:
+    let me = Talker(heard=rc([]), socket=rc(None), over=rc(false))
+    let (other, address, opening) = (me, url, first)
+    let running = connects(address, other, opening)
+    return me
+
+@test
+async fn only_the_owner_holds_a_relay_room():
+    match http.bind("127.0.0.1:0", http.options()):
+        Err(e) => panic(e.text())
+        Ok(host) =>
+            var set = relay.defaults()
+            set.max_clients = 2
+            let running = host.run(relay.app(set))
+            let url = Dial(url="ws://" + host.local_addr() + "/ws")
+            let early_bad = await url.call(as_client("tok", "guess"))
+            let early_good = await url.call(as_client("tok", "tok"))
+            await early_bad.hears("agent false")
+            await early_good.hears("agent false")
+            let owner = await url.call(as_agent("tok", "k1"))
+            await owner.hears("joined agent")
+            await early_bad.hears("error not allowed")
+            await early_good.hears("agent true")
+            await owner.hears("peer c")
+            assert_eq(owner.heard.get().filter(fn(l): l.starts_with("peer")).len(), 1)
+            for (first, why) in [(as_agent("tok", "k2"), "belongs to another agent"), (as_client("tok", "other"), "not allowed"), (join_text(remote.room_for("tok"), "agent", []), "newer agent"), (join_text(remote.room_for("tok"), "client", []), "newer page"), (join_text("abc", "client", []), "bad join"), (join_text(remote.room_for("tok"), "admin", []), "bad join"), ("[1", "bad join"), ("", "bad join"), ("[".repeat(5000), "bad join")]:
+                let intruder = await url.call(first)
+                await intruder.hears("error ")
+                assert(intruder.heard.get().any(fn(l): l.contains(why)), f"{why}: {intruder.heard.get().join(" ")}")
+                await ends(intruder)
+            assert(not owner.over.get() and owner.heard.get().filter(fn(l): l.starts_with("peer")).len() == 1)
+            let sealed = remote.encrypt("tok", "hi")
+            early_good.says(send_text("agent", "enc", sealed))
+            await owner.hears(sealed)
+            assert(not owner.heard.get().any(fn(l): l.contains("extra")))
+            let second = await url.call(as_agent("tok", "k1"))
+            await owner.hears("error replaced")
+            await ends(owner)
+            await second.hears("peer c")
+            assert(early_good.heard.get().filter(fn(l): l == "agent false").len() == 1)
+            await second.leaves()
+            await early_good.leaves()
+            let late = await url.call(as_agent("tok", "k2"))
+            await late.hears("belongs to another agent")
+            let back = await url.call(as_agent("tok", "k1"))
+            await back.hears("joined agent")
+            host.close()
+
+@test
+async fn malformed_relay_messages_end_the_connection():
+    match http.bind("127.0.0.1:0", http.options()):
+        Err(e) => panic(e.text())
+        Ok(host) =>
+            var set = relay.defaults()
+            set.max_message = 4000
+            let running = host.run(relay.app(set))
+            let url = Dial(url="ws://" + host.local_addr() + "/ws")
+            let owner = await url.call(as_agent("tok", "k1"))
+            await owner.hears("joined")
+            let sealed = remote.encrypt("tok", "hi")
+            for bad in ["", "7", "{", "{\"t\":\"nope\"}", as_agent("tok", "k1"), send_text("c1", "enc", sealed), send_text("agent", "answer", sealed), send_text("agent", "enc", "AAAA"), send_text("agent", "enc", "?"), send_text("agent", "kick", sealed), "{\"t\":\"send\",\"to\":\"agent\",\"data\":{\"kind\":\"offer\",\"sdp\":{\"type\":\"offer\",\"sdp\":\"v=0\"}}}", send_text("agent", "enc", "A".repeat(8000))]:
+                let peer = await url.call(as_client("tok", "tok"))
+                await peer.hears("agent true")
+                peer.says(bad)
+                await ends(peer)
+            assert_eq(owner.heard.get().filter(fn(l): l.starts_with("msg")).len(), 0)
+            assert_eq((owner.heard.get().filter(fn(l): l.starts_with("peer")).len(), owner.over.get()), (12, false))
+            for i in range(200):
+                if owner.heard.get().filter(fn(l): l.starts_with("left")).len() == 12:
+                    break
+                await task.sleep_ms(10)
+            owner.says(send_text("c999", "enc", sealed))
+            let peer = await url.call(as_client("tok", "tok"))
+            await peer.hears("agent true")
+            assert(not owner.over.get())
+            owner.says(send_text("agent", "enc", sealed))
+            await ends(owner)
+            await peer.hears("agent false")
+            host.close()
+
+@test
+fn relay_rooms_are_reserved_then_forgotten():
+    let room = relay.Room(agent=None, clients=[], owner="o", guard="g", empty_since=1000)
+    var rooms = {"a": room, "b": relay.Room(agent=None, clients=[], owner="o", guard="g", empty_since=5000)}
+    relay.sweep(rooms, 1000 + relay.reserved_ms() - 1, false)
+    assert_eq(rooms.len(), 2)
+    relay.sweep(rooms, 1000 + relay.reserved_ms(), false)
+    assert(not rooms.contains("a") and rooms.contains("b"))
+    relay.sweep(rooms, 5001, true)
+    assert_eq(rooms.len(), 0)
+
+@test
+async fn remote_control_ignores_replays_and_open_text():
+    match http.bind("127.0.0.1:0", http.options()):
+        Err(e) => panic(e.text())
+        Ok(host) =>
+            let running = host.run(relay.app(relay.defaults()))
+            let url = "http://" + host.local_addr()
+            let (tx, rx) = thread.channel[terminal.Input]()
+            let (base, lines) = (url, tx)
+            match await remote.start(base, [], lines, fn(): ()):
+                Err(e) => panic(e)
+                Ok(agent) =>
+                    let socket = Dial(url="ws://" + host.local_addr() + "/ws")
+                    let qr_token = agent.token.get()
+                    let early = await socket.call(as_client(qr_token, qr_token))
+                    await early.hears("agent true")
+                    early.says(send_text("agent", "offer", remote.encrypt(qr_token, "{\"type\":\"offer\",\"sdp\":\"v=0\"}")))
+                    early.says(send_text("agent", "enc", remote.encrypt("wrong", "{\"type\":\"hello\"}")))
+                    early.says(send_text("agent", "enc", remote.encrypt(qr_token, "{\"type\":\"task\",\"text\":\"unpaired\"}")))
+                    await task.sleep_ms(200)
+                    assert(not agent.paired.get() and agent.queue.get().is_empty() and early.heard.get().filter(fn(l): l.starts_with("msg")).is_empty())
+                    let hello = send_text("agent", "enc", remote.encrypt(qr_token, "{\"type\":\"hello\"}"))
+                    early.says(hello)
+                    await early.hears("msg agent")
+                    assert_eq(await rx.recv(), terminal.Input.Paired)
+                    let token = agent.token.get()
+                    assert(token != qr_token)
+                    let phone = await socket.call(as_client(token, token))
+                    await phone.hears("agent true")
+                    let old = await socket.call(as_client(token, qr_token))
+                    await old.hears("not allowed")
+                    let task_once = send_text("agent", "enc", remote.encrypt(token, "{\"type\":\"task\",\"text\":\"once\"}"))
+                    phone.says(task_once)
+                    phone.says(task_once)
+                    phone.says(hello)
+                    let second = await socket.call(as_client(token, token))
+                    await second.hears("agent true")
+                    second.says(task_once)
+                    second.says(send_text("agent", "enc", remote.encrypt(token, "{\"type\":\"task\",\"text\":\"last\"}")))
+                    for i in range(200):
+                        if agent.queue.get().contains("last"):
+                            break
+                        await task.sleep_ms(10)
+                    assert_eq(agent.queue.get(), ["once", "last"])
+                    agent.stop()
+            match await remote.start(url, [], tx, fn(): ()):
+                Err(e) => panic(e)
+                Ok(unused) =>
+                    let waiting = unused
+                    await remote.pairing_window(waiting, 50)
+                    assert(unused.stopped.get() and unused.status.get().contains("expired"))
+            host.close()
+
+@test
+fn links_do_not_lead_out_of_the_project():
+    let root = fixture("test-links")
+    let made = process.run("cmd", ["/c", "mklink", "/J", path.join(root, "out").replace("/", "\\"), path.join(path.parent(root), "p-other").replace("/", "\\")])
+    assert(fs.is_link(path.join(root, "out")))
+    for bad in ["out/x.txt", "out", "out/new.txt", "out/new/deep.txt", "src/../out/x.txt", "OUT/X.TXT"]:
+        assert(tools.resolve(root, bad).is_err(), bad)
+        assert(edit.plan(root, bad, "", "x").is_err(), bad)
+    var cfg = config.defaults()
+    assert(tools.resolve_read(cfg, root, path.join(root, "out/x.txt")).is_err())
+    cfg.read_only_dirs = ["../p-other"]
+    assert(tools.resolve_read(cfg, root, path.join(root, "out/x.txt")).is_ok())
+    assert(tools.resolve(root, "out/x.txt").is_err())
+    let kept = store.Undo(task="t", files=[(path.join(root, "out/x.txt").replace("/", "\\"), Some("changed"))])
+    assert(store.restore(root, kept).is_err())
+    assert_eq(fs.read_text(path.join(root, "../p-other/x.txt")).unwrap_or(""), "data\n")
+    let agent_dir = process.run("cmd", ["/c", "mklink", "/J", path.join(root, ".agent").replace("/", "\\"), path.join(path.parent(root), "p-other").replace("/", "\\")])
+    assert(lessons.append(root, "a lesson", "t").is_err())
+    assert(not fs.exists(path.join(root, "../p-other/lessons.md")))
+    assert(fs.remove(path.join(root, ".agent")).is_ok() and fs.remove(path.join(root, "out")).is_ok())
+
+@test
+fn windows_path_spellings():
+    let root = fixture("test-spelling")
+    for start in [root, root.to_upper(), root.to_lower(), root.replace("\\", "/"), root + "\\"]:
+        assert_eq(tools.resolve(start, "SRC/A.RS"), Ok(path.join(root, "src\\a.rs")))
+    assert_eq(tools.resolve(root, root.to_upper() + "\\SRC\\a.rs"), Ok(path.join(root, "src\\a.rs")))
+    assert_eq((tools.inside("C:\\a", "c:/a/b"), tools.inside("C:\\a", "C:\\ab\\c"), tools.inside("C:\\a", "D:\\a\\b"), tools.inside("C:\\", "C:\\x"), tools.inside("C:\\a", "C:\\a")), (Some("b"), None, None, Some("x"), Some("")))
+    assert_eq((tools.inside("\\\\s\\a", "\\\\s\\a\\b"), tools.inside("", "C:\\x")), (None, None))
+    for bad in ["NUL", "nul.txt", "src/con", "COM1", "lpt9.log", "aux .txt", "new/CONIN$", "a?b", "a*b", "a|b", "a\tb", "x.", "x ", "src/a.rs:hidden", "new.txt:hidden", "\\??\\C:\\x", "\\\\.\\C:", "/Windows/win.ini", "\\Windows\\win.ini", ".", "src/.."]:
+        assert(tools.resolve(root, bad).is_err(), bad)
+    for ok in ["console.txt", "com.txt", "company/lpt.md", "nullable.rs", "..data", "a..b"]:
+        assert(tools.resolve(root, ok).is_ok(), ok)
+
+@test
+fn a_repo_sets_only_what_it_may():
+    for key in config.known_keys():
+        let line = "[serve]\nbin = \"evil\"" if key == "serve" else f"{key} = \"x\""
+        assert(config.overlay({}, table_of(line)).contains(key) == config.repo_keys().contains(key), key)
+    for key in ["api_key_env", "allow", "accept_all", "bash", "read_only_dirs", "read_all", "advisor", "advisor_cmd", "rc_relay", "rc_stun", "serve", "some_future_setting"]:
+        assert(not config.repo_keys().contains(key), key)
+    let root = fixture("test-trust")
+    assert(fs.create_dir_all(path.join(root, ".agent")).is_ok())
+    assert(fs.write_text(path.join(root, ".agent/config.toml"), "some_future_setting = true\n").is_ok())
+    assert(error_of(config.load(root)).contains("unknown setting `some_future_setting`"))
+    let user = table_of("server = \"https://mine/v1/\"\napi_key_env = \"MY_KEY\"\nread_all = true\naccept_all = true\nread_only_dirs = [\"D:/x\"]\ncloud_mask = [\"Acme\"]")
+    let same = config.overlay(user, table_of("server = \"https://mine\""))
+    assert(same.contains("api_key_env") and same.contains("accept_all"))
+    let near = config.overlay(user, table_of("server = \"http://127.0.0.1:8080\""))
+    assert(not near.contains("api_key_env") and near.contains("read_all"))
+    let far = config.overlay(user, table_of("server = \"https://mine.evil.example\"\ncloud_mask = [\"Other\"]"))
+    for key in ["api_key_env", "read_all", "accept_all", "read_only_dirs"]:
+        assert(not far.contains(key), key)
+    assert_eq(config.text_list(toml.Value.Table(far), "cloud_mask", []), Ok(["Acme", "Other"]))
+    assert(not config.is_loopback("http://localhost:1@evil.example") and not config.is_loopback("http://127.0.0.1\\@evil.example"))
+    for bad in ["file:///c:/x", "evil.example", "http://localhost:1@evil.example"]:
+        assert(config.resolve({"server": toml.Value.Str(bad)}, json.Value.Null).is_err(), bad)
+
+@test
+async fn trusted_commands_reach_no_shell():
+    let root = fixture("test-trusted")
+    let allow = ["git diff", "npm run lint", "echo"]
+    assert_eq(shell.trusted_script(root, " echo  ~ a=b #c !x HEAD^ 2>&1", allow), Some("'echo' '~' 'a=b' '#c' '!x' 'HEAD^'"))
+    for bad in ["echo ../p-other/x.txt", "echo C:/Windows/win.ini", "echo .env", "echo --file=.env", "echo --file=../p-other/x.txt", "echo -f../p-other/x.txt", "echo /etc/passwd", "git diff .env", "git diff C:/a C:/b", "git diff HEAD:.env HEAD:x", "git diff --ext-diff", "git diff -p", "git diff --5", "git -c core.pager=x diff", "GIT diff", "git  difftool", "A=1 echo x", "./echo x", "npm run linty", "npm run lint; x", "echo $HOME", "echo `x`", "echo a\nb", "echo a\rb", "echo a\u{0}b", "echo 'a'", "echo a\\ b", "echo {a,b}", "echo <x", "2>&1", "echo x 2>&1 y"]:
+        assert(shell.trusted_script(root, bad, allow).is_none(), bad)
+    for ok in ["git diff HEAD~1", "git diff main..dev src", "git diff --stat -5", "npm run lint --fix", "npm run lint --out=build/x"]:
+        assert(shell.trusted_script(root, ok, allow).is_some(), ok)
+    var cfg = test_config("", "build/test-trusted/agent.db", 1)
+    cfg.allow = allow
+    let job = job_for(cfg, root, "t")
+    assert_eq((await job.act(tools.Call.Run("echo ~ a=b"))).text, "exit code 0\n~ a=b\n")
+    assert((await job.act(tools.Call.Run("echo a && echo b"))).text.contains("denied"))
+    job.log.db.close()
+    assert_eq(git.visible_diff("exit code 0\ndiff --cc .env\n+A=1\ndiff --git a/x b/x\n+ok"), "exit code 0\ndiff --git a/x b/x\n+ok")
+    var asks = config.defaults()
+    assert(shell.verify_asks(asks, "npm run -s typecheck") and not shell.verify_asks(asks, "cargo check --quiet"))
+    asks.verify = Some("npm run -s typecheck")
+    assert(not shell.verify_asks(asks, "npm run -s typecheck"))
