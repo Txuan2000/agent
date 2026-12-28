@@ -160,7 +160,7 @@ async fn nothing() -> Option[str]:
     return None
 
 fn recorder(seen: Rc[Seen], targets: list[str]) -> ui.Ui:
-    return ui.Ui(show=fn(e): seen.set(note(seen.get(), e, targets)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): never(), advise=fn(_): nothing())
+    return ui.Ui(show=fn(e): seen.set(note(seen.get(), e, targets)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): never(), advise=fn(_): nothing(), edit=fn(_, _): ui.always(), proceed=fn(_): ui.always())
 
 fn yes_no(b: bool) -> str:
     return "yes" if b else "no"

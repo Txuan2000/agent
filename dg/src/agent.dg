@@ -94,6 +94,15 @@ impl Job:
     fn say(self, role: str, content: str):
         self.msgs.update(fn(v: inout list[model.Message]): v.push(model.Message(role=role, content=content)))
 
+    fn save(self, wanted: str, old: str, new: str) -> task.Task[Output]:
+        return save(self, wanted, old, new)
+
+    fn step(self, s: script.Step) -> task.Task[Output]:
+        return run_step(self, s)
+
+    fn run_script(self, source: str) -> task.Task[Output]:
+        return run_script(self, source)
+
     fn think(self, msgs: list[model.Message], style: model.Style, phase: str) -> task.Task[Result[model.Reply, str]]:
         return think(self, msgs, style, phase)
 
@@ -111,6 +120,9 @@ impl Job:
 
     fn prepare(self, question: str) -> task.Task[Result[bool, str]]:
         return prepare(self, question)
+
+    fn plan(self) -> task.Task[Result[str, str]]:
+        return plan(self)
 
     fn retrieve(self) -> task.Task[Result[(), str]]:
         return retrieve_files(self)
@@ -148,19 +160,26 @@ async fn think(job: Job, msgs: list[model.Message], style: model.Style, phase: s
     job.emit("llm", [("phase", ui.text(phase)), ("timings", reply.timings.to_json())])
     return Ok(reply)
 
-fn show_change(job: Job, change: edit.Change, name: str) -> Applied:
-    let patch = diff.unified(change.before.unwrap_or(""), change.after, name, name, 2)
+fn show_change(job: Job, change: edit.Change, name: str, patch: str) -> Applied:
     job.emit("edited", [("path", ui.text(name)), ("diff", ui.text(patch)), ("before", ui.optional(change.before))])
     return Applied(file=name, patch=patch)
 
-fn save(job: Job, wanted: str, old: str, new: str) -> Output:
+async fn save(job: Job, wanted: str, old: str, new: str) -> Output:
     match edit.plan(job.root, wanted, old, new):
         Err(e) => return wrong(e)
         Ok(change) =>
+            let name = tools.inside(job.root, change.file).unwrap_or(wanted)
+            let patch = diff.unified(change.before.unwrap_or(""), change.after, name, name, 2)
+            let ask = job.screen.edit
+            if not await ask(name, patch):
+                job.emit("denied", [("call", json.obj([("tool", ui.text("edit")), ("args", json.obj([("path", ui.text(name))]))]))])
+                return wrong("The user rejected this edit; the file is unchanged. Choose another approach or call done.")
+            if edit.plan(job.root, wanted, old, new) != Ok(change):
+                return wrong(f"{name} changed while the edit waited for approval; read it again")
             match edit.write_logged(job.log, job.root, change):
                 Err(e) => return wrong(e)
                 Ok(_) =>
-                    let applied = show_change(job, change, tools.inside(job.root, change.file).unwrap_or(wanted))
+                    let applied = show_change(job, change, name, patch)
                     let text = f"created {applied.file}" if change.before.is_none() else f"edited {applied.file}\n{tools.shorten(applied.patch, 1500)}"
                     return Output(ok=true, text=text, applied=[applied])
 
@@ -191,16 +210,16 @@ fn step_call(s: script.Step) -> Result[tools.Call, str]:
             return Ok(tools.Call.Edit(first, anchor, edit.without_edge_newlines(s.text(2, "text")?) + "\n" + anchor))
         other => return Err(f"unknown call {other}; use repo.read(path, start, end), repo.search(pattern, glob), edit.replace/insert_after/insert_before/create/delete")
 
-fn run_step(job: Job, s: script.Step) -> Output:
+async fn run_step(job: Job, s: script.Step) -> Output:
     match step_call(s):
         Err(e) => return wrong(e)
         Ok(tools.Call.Edit(file, old, new)) =>
             if old == "" and s.name != "edit.create":
                 return wrong(f"{s.name} needs text that is in the file")
-            return save(job, file, old, new)
+            return await job.save(file, old, new)
         Ok(call) => return output_of(look(job, call))
 
-fn run_script(job: Job, source: str) -> Output:
+async fn run_script(job: Job, source: str) -> Output:
     match script.parse(source):
         Err(e) => return wrong(f"cannot parse the script: {e}")
         Ok(steps) =>
@@ -210,7 +229,8 @@ fn run_script(job: Job, source: str) -> Output:
                 return wrong(f"{steps.len()} calls in one block; use at most 12")
             var out = fine("")
             for i in range(steps.len()):
-                let got = run_step(job, steps[i])
+                let now = steps[i]
+                let got = await job.step(now)
                 out.text += f"[{i + 1}] {steps[i].name} (line {steps[i].line}):\n"
                 out.applied.extend(got.applied)
                 if not got.ok:
@@ -241,8 +261,8 @@ fn plan_read(job: Job, command: str) -> Result[(str, Output), str]:
 
 async fn act(job: Job, call: tools.Call) -> Output:
     match call:
-        tools.Call.Edit(file, old, new) => return save(job, file, old, new)
-        tools.Call.Code(source) => return run_script(job, source)
+        tools.Call.Edit(file, old, new) => return await job.save(file, old, new)
+        tools.Call.Code(source) => return await job.run_script(source)
         tools.Call.Read(line) =>
             match plan_read(job, line):
                 Err(e) => return wrong(e)
@@ -311,10 +331,40 @@ async fn retrieve_files(job: Job) -> Result[(), str]:
         job.say("user", retrieve.render(keywords, files))
     return Ok(())
 
+async fn plan(job: Job) -> Result[str, str]:
+    for look in range(6):
+        let reply = (await job.think(job.msgs.get(), model.planning(), "plan"))?
+        match tools.parse(reply.text):
+            Err(_) => return Ok(reply.text.split("\n{\"tool\"")[0].trim())
+            Ok(tools.Call.Done(summary)) => return Ok(summary)
+            Ok(call) =>
+                job.say("assistant", reply.text)
+                if not only_reads(call):
+                    job.say("user", "Not run: only the plan is wanted now. " + prompt.plan_request())
+                    continue
+                let name = tools.name_of(call)
+                job.emit("tool_call", [("call", raw_call(reply.text))])
+                let out = await job.act(call)
+                job.emit("tool_result", [("tool", ui.text(name)), ("text", ui.text(out.text)), ("is_error", json.Value.Bool(not out.ok))])
+                if job.halt.is_hit():
+                    return Err("cancelled")
+                job.say("user", f"Result of {name}:\n{out.text}\n\nWhen you know enough, write the plan: a short numbered list of at most 5 steps, as plain text.")
+    return Err("no plan after 6 lookups: name the file or function to change")
+
+fn only_reads(call: tools.Call) -> bool:
+    match call:
+        tools.Call.Edit(_, _, _) | tools.Call.Run(_) | tools.Call.Code(_) => return false
+        _ => return true
+
 async fn prepare(job: Job, question: str) -> Result[bool, str]:
     if job.msgs.get().is_empty():
         job.say("system", prompt.system(job.cfg, job.root))
     job.say("user", question)
+    let attached = reader.mentioned(job.cfg, job.root, question)
+    for (name, content) in attached:
+        job.say("user", f"Content of {name}:\n{content}")
+    if not attached.is_empty():
+        job.emit("attached", [("files", ui.texts(attached.map(fn(f): f.0)))])
     let learned = lessons.relevant(lessons.load(job.root), question)
     if not learned.is_empty():
         job.say("user", prompt.lessons_header() + "\n- " + learned.join("\n- "))
@@ -325,13 +375,19 @@ async fn prepare(job: Job, question: str) -> Result[bool, str]:
     let planned = job.cfg.plan or (job.cfg.auto_plan and prompt.needs_plan(question))
     if planned:
         job.say("user", prompt.plan_request())
-        let plan = (await job.think(job.msgs.get(), model.planning(), "plan"))?
-        job.emit("plan", [("text", ui.text(plan.text))])
-        job.say("assistant", plan.text)
+        let shown = (await job.plan())?
+        job.emit("plan", [("text", ui.text(shown))])
+        job.say("assistant", shown)
+        let ask = job.screen.proceed
+        if not await ask(shown):
+            return Err(plan_kept())
         let steps = Progress(inspected=false, implemented=false, verified=false).steps(false, job.verify != "")
         job.emit("progress", [("steps", ui.texts(steps))])
         job.say("user", prompt.plan_go() + "\n" + checklist(steps))
     return Ok(planned)
+
+fn plan_kept() -> str:
+    return "The plan was not carried out. Say what should change in it."
 
 fn checklist(steps: list[str]) -> str:
     return "Task progress (tracked from completed tool results):\n" + steps.join("\n")
@@ -377,7 +433,11 @@ fn raw_call(reply: str) -> json.Value:
 async fn work(job: Job, question: str) -> Result[str, str]:
     let cfg = job.cfg
     job.emit("start", [("task", ui.text(question)), ("root", ui.text(job.root)), ("verify", ui.text(job.verify) if job.verify != "" else json.Value.Null)])
-    let planned = (await job.prepare(question))?
+    let prepared = await job.prepare(question)
+    if prepared == Err(plan_kept()):
+        job.emit("done", [("summary", ui.text(plan_kept()))])
+        return Ok(plan_kept())
+    let planned = prepared?
     let probe = cfg
     let (limit, compact_at) = context.limits(cfg.context_limit, cfg.compact_at, await model.server_context(probe))
     var trigger = compact_at

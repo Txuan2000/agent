@@ -51,7 +51,10 @@ async fn run_once(cfg: config.Config, root: str, question: str, yes: bool, as_js
     let (tx, rx) = thread.channel[terminal.Input]()
     let tty = not as_json and term.has_keyboard() and term.has_screen()
     let s = terminal.screen(tx, tty, false)
-    s.accept_all.set(yes)
+    let base = root
+    s.root.set(base)
+    if yes:
+        s.set_mode("auto")
     s.begin(halt)
     s.resume()
     let ticking = s.ticks()

@@ -2,9 +2,12 @@ import advisor
 import config
 import outbound
 import stop
+import suggest
+import tools
 import ui
 import std.editor
 import std.fs
+import std.ignore
 import std.io
 import std.json
 import std.keys
@@ -23,9 +26,12 @@ enum Input:
     Paired
 
 struct Ask:
-    question: list[str]
+    title: str
+    body: list[str]
+    question: str
     options: list[str]
     at: int
+    shift_tab: int
     since: int
     reply: thread.Sender[int]
 
@@ -43,7 +49,8 @@ struct Screen:
     tail: Rc[str]
     asking: Rc[Option[Ask]]
     halt: Rc[Option[stop.Stop]]
-    accept_all: Rc[bool]
+    mode: Rc[str]
+    offers_auto: Rc[bool]
     accepted: Rc[list[str]]
     used: Rc[int]
     edited: Rc[list[str]]
@@ -54,14 +61,36 @@ struct Screen:
     paused: Rc[bool]
     kb: Rc[Option[term.Keyboard]]
     pumping: Rc[Option[task.Task[()]]]
+    root: Rc[str]
+    commands: Rc[list[suggest.Pick]]
+    files: Rc[Option[list[str]]]
+    picks: Rc[list[suggest.Pick]]
+    picked: Rc[int]
+    hidden: Rc[str]
+    shell: Rc[bool]
+    help: Rc[bool]
+    example: Rc[bool]
+    notice: Rc[str]
+    notice_end: Rc[int]
+    call: Rc[str]
+    steps: Rc[list[str]]
+    queue: Rc[list[str]]
+    transcript: Rc[list[str]]
+    pager: Rc[Option[int]]
+    held: Rc[str]
 
 fn screen(lines: thread.Sender[Input], tty: bool, prompting: bool) -> Screen:
-    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("> ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), accept_all=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None))
+    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("❯ ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), mode=rc("edits"), offers_auto=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None), root=rc(""), commands=rc([]), files=rc(None), picks=rc([]), picked=rc(0), hidden=rc(""), shell=rc(false), help=rc(false), example=rc(true), notice=rc(""), notice_end=rc(0), call=rc(""), steps=rc([]), queue=rc([]), transcript=rc([]), pager=rc(None), held=rc(""))
 
 fn columns() -> int:
     match term.size():
         Some(size) => return size.0 if size.0 >= 20 else 20
         None => return 100
+
+fn height() -> int:
+    match term.size():
+        Some(size) => return size.1 if size.1 >= 10 else 10
+        None => return 30
 
 fn printable(s: str) -> str:
     var out = ""
@@ -91,17 +120,7 @@ fn fit(s: str, cells: int) -> str:
 fn wrap(s: str, cells: int) -> list[str]:
     var out: list[str] = []
     for line in printable(s).split("\n"):
-        var row = ""
-        var used = 0
-        for c in line.chars():
-            let w = width.of(c)
-            if used + w > cells:
-                out.push(row)
-                row = ""
-                used = 0
-            row += f"{c}"
-            used += w
-        out.push(row)
+        out.extend(suggest.flow(line, cells))
     return out
 
 fn up(rows: int) -> str:
@@ -146,9 +165,18 @@ impl Screen:
         return gone + "\r" + up(rows) + "\u{1b}[J"
 
     fn draw(self, printed: str):
+        self.draw_full(printed, printed)
+
+    fn draw_full(self, printed: str, full: str):
+        if full != "" and self.tty:
+            self.transcript.update(fn(v: inout list[str]): keep(v, full))
         if not self.tty:
             io.write(printed)
             io.flush()
+            return
+        if self.pager.get().is_some():
+            self.held.set(self.held.get() + printed)
+            self.page()
             return
         let cols = columns()
         var out = "\u{1b}[?2026h" + self.wipe() + printed
@@ -157,9 +185,7 @@ impl Screen:
             out += row + "\r\n"
         self.above.set(rows.len())
         if self.asking.get().is_none() and self.prompting.get():
-            var ed = self.ed.get()
-            out += ed.render(cols)
-            self.ed.set(ed)
+            out += self.input(cols)
         elif not rows.is_empty():
             out += "\u{1b}[?25l"
         else:
@@ -167,37 +193,182 @@ impl Screen:
         io.write(out + "\u{1b}[?2026l")
         io.flush()
 
+    fn input(self, cols: int) -> str:
+        var ed = self.ed.get()
+        var out = ed.render(cols)
+        let drawn = ed
+        self.ed.set(drawn)
+        if ed.text() == "" and not ed.search and self.example.get():
+            out += self.dim(fit("Try \"fix the failing test in @<file>\"", cols - 3)) + "\r\u{1b}[2C"
+        var rows = [self.rule(cols)]
+        rows.extend(self.below(cols))
+        let down = ed.p_rows.len() - 1 - ed.p_crow
+        if down > 0:
+            out += f"\u{1b}[{down}B"
+        for row in rows:
+            out += "\r\n" + row
+        out += "\r" + up(down + rows.len())
+        return out + (f"\u{1b}[{ed.p_ccol}C" if ed.p_ccol > 0 else "")
+
+    fn rule(self, cols: int) -> str:
+        return self.paint("38;5;204", "─".repeat(cols - 1)) if self.shell.get() else self.dim("─".repeat(cols - 1))
+
+    fn below(self, cols: int) -> list[str]:
+        if self.help.get():
+            return [
+                "  ! for shell mode         shift+tab to cycle modes    ctrl+o to see full transcript",
+                "  / for commands           shift+enter to add a line   ctrl+r to search history",
+                "  @ for file paths         esc twice to clear input    ctrl+c twice to exit",
+            ].map(fn(l): self.dim(fit(l, cols - 1)))
+        if self.notice.get() != "":
+            return [self.dim("  " + fit(self.notice.get(), cols - 3))]
+        if self.shell.get():
+            return [self.paint("38;5;204", "  ! for shell mode") + self.dim(" · runs without asking")]
+        let (name, code) = mode_label(self.mode.get())
+        let status = fit(self.status.get(), cols - 4)
+        let how = " (shift+tab to cycle)"
+        let longer = how + " · ? for shortcuts"
+        let tail = longer if width.of_str(name + longer + status) < cols - 4 else how
+        let space = cols - 3 - width.of_str(name + tail) - width.of_str(status)
+        let left = "  " + self.paint(code, name) + self.dim(tail)
+        return [left + (" ".repeat(space) + self.dim(status) if space > 1 else "")]
+
     fn live(self, cols: int) -> list[str]:
         match self.asking.get():
             Some(ask) => return self.menu(ask, cols)
             None => pass
         var rows: list[str] = []
+        if self.call.get() != "":
+            rows.push("")
+            rows.push(self.dim("● ") + self.titled(fit(self.call.get(), cols - 3)))
         if self.tail.get() != "":
-            rows.push("  " + fit(self.tail.get(), cols - 2))
+            rows.push("  " + fit(self.tail.get(), cols - 3))
         if self.busy.get() != "":
             let marks = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
             let seconds = (time.now_ms() - self.since.get()) / 1000
-            let tail = f" ({seconds}s · esc to interrupt)"
+            let tail = f" ({lasting(seconds)} · esc to interrupt)"
             rows.push("")
             rows.push(self.accent(f"{marks[self.frame.get() % marks.len()]} {fit(self.busy.get(), cols - tail.len() - 4)}…") + self.dim(tail))
+            let steps = self.steps.get()
+            for i in range(steps.len()):
+                rows.push(self.dim(("  ⎿  " if i == 0 else "     ") + fit(steps[i], cols - 7)))
         if self.prompting.get():
-            let status = fit(self.status.get(), cols - 8)
-            var used = 4
-            for c in status.chars():
-                used += width.of(c)
             rows.push("")
-            rows.push(self.dim(f"── {status} " + "─".repeat(cols - used - 1 if cols - used > 1 else 0)))
+            let waiting = self.queue.get()
+            for text in waiting.slice(0, 3 if waiting.len() > 3 else waiting.len()):
+                rows.push(self.dim("  ❯ " + fit(text, cols - 14) + " (queued)"))
+            rows.extend(self.pick_rows(cols))
+            rows.push(self.rule(cols))
+        return rows
+
+    fn pick_rows(self, cols: int) -> list[str]:
+        let all = self.picks.get()
+        if all.is_empty():
+            return []
+        let at = self.picked.get()
+        let from = suggest.window_start(at, all.len(), 6)
+        var wide = 0
+        for p in all:
+            wide = width.of_str(p.name) if width.of_str(p.name) > wide else wide
+        wide = cols / 2 if wide > cols / 2 else wide
+        var rows: list[str] = []
+        for i in range(from, from + 6 if from + 6 < all.len() else all.len()):
+            let about = all[i].about
+            let name = fit(all[i].name, wide + 1 if about != "" else cols - 5)
+            let gap = " ".repeat(wide - width.of_str(name) + 3 if wide > width.of_str(name) else 3)
+            let row = name + (gap + fit(about, cols - wide - 9) if about != "" else "")
+            rows.push(self.paint("38;5;147", "  ❯ " + row) if i == at else "    " + self.dim(row))
         return rows
 
     fn menu(self, ask: Ask, cols: int) -> list[str]:
-        var rows = ["", self.dim("─".repeat(cols - 1))]
-        for line in ask.question:
-            rows.push(" " + fit(line, cols - 2))
+        var rows = ["", self.paint("38;5;147", "─".repeat(cols - 1))]
+        if ask.title != "":
+            rows.push(" " + self.paint("1;38;5;147", fit(ask.title, cols - 2)))
+            rows.push("")
+            rows.extend(ask.body)
+            rows.push("")
+        for line in wrap(ask.question, cols - 3):
+            rows.push(" " + line)
         for i in range(ask.options.len()):
             let label = f"{i + 1}. {fit(ask.options[i], cols - 8)}"
-            rows.push(self.accent(f" ❯ {label}") if i == ask.at else f"   {label}")
-        rows.push(self.dim(" ↑↓ choose · Enter confirm · Esc cancel"))
+            rows.push(self.paint("38;5;147", f" ❯ {label}") if i == ask.at else f"   {label}")
+        rows.push("")
+        rows.push(self.dim(" ↑↓ to choose · Enter to confirm · Esc to cancel"))
         return rows
+
+    fn titled(self, text: str) -> str:
+        match text.find("("):
+            Some(at) => return self.bold(text.slice(0, at)) + text.slice(at, text.len())
+            None => return self.bold(text)
+
+    fn cycle(self):
+        var modes = ["manual", "edits", "plan"]
+        if self.offers_auto.get():
+            modes.push("auto")
+        var next = "manual"
+        for i in range(modes.len()):
+            if modes[i] == self.mode.get():
+                next = modes[(i + 1) % modes.len()]
+        self.mode.set(next)
+        self.draw("")
+
+    fn set_mode(self, mode: str):
+        self.mode.set(mode)
+        if mode == "auto":
+            self.offers_auto.set(true)
+
+    fn say_briefly(self, text: str):
+        self.notice.set(text)
+        self.notice_end.set(time.now_ms() + 2000)
+        self.draw("")
+
+    fn page_at(self, move: int) -> (list[str], int, int):
+        let rows = transcript_rows(self.transcript.get(), columns() - 1)
+        let tall = height() - 2
+        let last = rows.len() - tall if rows.len() > tall else 0
+        let shown = self.pager.get().unwrap_or(-1)
+        let at = (last if shown < 0 or shown > last else shown) + move
+        return (rows, 0 if at < 0 else last if at > last else at, last)
+
+    fn page(self):
+        let cols = columns()
+        let (rows, from, last) = self.page_at(0)
+        let end = from + height() - 2
+        var out = "\u{1b}[?2026h\u{1b}[?25l\u{1b}[H"
+        for row in rows.slice(from, end if end < rows.len() else rows.len()):
+            out += row + "\u{1b}[0m\u{1b}[K\r\n"
+        out += "\u{1b}[J" + self.dim("─".repeat(cols - 1)) + "\r\n"
+        out += self.dim(fit("  Showing detailed transcript · ↑↓ PgUp PgDn to scroll · ctrl+o or esc to close", cols - 1))
+        io.write(out + "\u{1b}[?2026l")
+        io.flush()
+
+    fn open_pager(self):
+        self.pager.set(Some(-1))
+        io.write("\u{1b}[?1049h")
+        self.page()
+
+    fn close_pager(self):
+        if self.pager.replace(None).is_some():
+            io.write("\u{1b}[?1049l")
+            self.draw_full(self.held.replace(""), "")
+
+    fn pager_key(self, e: keys.Event):
+        let tall = height() - 2
+        var move = 0
+        match e:
+            keys.Event.Key(keys.Code.Up, _, _, _) => move = -1
+            keys.Event.Key(keys.Code.Down, _, _, _) => move = 1
+            keys.Event.Key(keys.Code.PageUp, _, _, _) => move = -tall
+            keys.Event.Key(keys.Code.PageDown, _, _, _) => move = tall
+            keys.Event.Key(keys.Code.Home, _, _, _) => move = -100000000
+            keys.Event.Key(keys.Code.End, _, _, _) => move = 100000000
+            keys.Event.Key(keys.Code.Esc, _, _, _) | keys.Event.Key(keys.Code.Char('q'), _, _, _) | keys.Event.Key(keys.Code.Char('o'), true, _, _) | keys.Event.Key(keys.Code.Char('c'), true, _, _) =>
+                self.close_pager()
+                return
+            _ => pass
+        let (rows, at, last) = self.page_at(move)
+        self.pager.set(Some(-1 if at == last else at))
+        self.page()
 
     fn answer(self, choice: int):
         match self.asking.replace(None):
@@ -219,6 +390,10 @@ impl Screen:
             keys.Event.Key(keys.Code.Esc, _, _, _) =>
                 self.answer(last)
                 return
+            keys.Event.Key(keys.Code.Tab, _, _, true) =>
+                if ask.shift_tab >= 0:
+                    self.answer(ask.shift_tab)
+                    return
             keys.Event.Key(keys.Code.Char(c), ctrl, _, _) =>
                 if ctrl and c == 'c':
                     self.interrupt()
@@ -239,58 +414,206 @@ impl Screen:
                 halt.fire()
             None => pass
 
-    fn submit(self, text: str):
+    fn submit(self, typed: str):
         let gone = self.wipe()
         var ed = self.ed.get()
         let last = ed.finish()
-        if text.ends_with("\\"):
-            ed.set_text(text.slice(0, text.len() - 1) + "\n")
+        if typed.ends_with("\\"):
+            ed.set_text(typed.slice(0, typed.len() - 1) + "\n")
             self.ed.set(ed)
             io.write(gone)
             self.draw("")
             return
+        let text = "!" + typed if self.shell.get() and typed.trim() != "" else typed
         if ed.add_history(text):
             remember(text)
         self.ed.set(ed)
+        self.set_shell(false)
+        self.picks.set([])
         io.write(gone)
         if text.trim() == "":
             self.draw("")
             return
-        let queued = "\n" + self.dim("  queued until the current task ends") if self.halt.get().is_some() else ""
-        self.out("\n" + self.paint("48;5;237", "> " + printable(text).replace("\n", "\n  ")) + queued)
+        self.example.set(false)
+        if self.halt.get().is_some():
+            self.queue.update(fn(v: inout list[str]): v.push(text))
+            self.draw("")
+        else:
+            self.echo(text)
         self.lines.send(Input.Line(text))
 
+    fn echo(self, text: str):
+        let typed_shell = text.starts_with("!")
+        let rows = wrap(text.slice(1, text.len()) if typed_shell else text, columns() - 4)
+        var out = "\n"
+        for i in range(rows.len()):
+            out += self.paint("48;5;237", ("  " if i > 0 else "! " if typed_shell else "❯ ") + rows[i] + " ") + "\n"
+        self.draw(out)
+
+    fn dequeue(self, text: str):
+        let waiting = self.queue.get()
+        if not waiting.is_empty() and waiting[0] == text:
+            self.queue.set(waiting.slice(1, waiting.len()))
+            self.echo(text)
+
+    fn set_shell(self, on: bool):
+        self.shell.set(on)
+        var ed = self.ed.get()
+        ed.prompt = "! " if on else "❯ "
+        self.ed.set(ed)
+
+    fn known_files(self) -> list[str]:
+        match self.files.get():
+            Some(all) => return all
+            None => pass
+        let all = ignore.walk(self.root.get(), ignore.options()).unwrap_or([]).map(fn(f): tools.slashes(f.rel)).filter(fn(f): not tools.is_denied(f))
+        self.files.set(Some(all))
+        return all
+
+    fn find_picks(self):
+        let ed = self.ed.get()
+        let text = ed.text()
+        var found: list[suggest.Pick] = []
+        if text != self.hidden.get() and not ed.search:
+            self.hidden.set("")
+            match suggest.mention_at(ed.buf, ed.cur):
+                Some(at) =>
+                    let wanted = text_of(ed.buf.slice(at + 1, ed.cur))
+                    found = suggest.files(self.known_files(), wanted).filter(fn(p): p.name != wanted)
+                None =>
+                    self.files.set(None)
+                    if not self.shell.get():
+                        found = suggest.commands(self.commands.get(), text)
+        if found != self.picks.get():
+            self.picked.set(0)
+        self.picks.set(found)
+
+    fn take_pick(self):
+        let pick = self.picks.get()[self.picked.get()]
+        var ed = self.ed.get()
+        match suggest.mention_at(ed.buf, ed.cur):
+            Some(at) => ed.replace(at, ed.cur, f"@{pick.name} ".chars())
+            None => ed.set_text(pick.name + " ")
+        self.ed.set(ed)
+        self.picks.set([])
+
+    fn pick_key(self, e: keys.Event) -> bool:
+        let total = self.picks.get().len()
+        if total == 0:
+            return false
+        match e:
+            keys.Event.Key(keys.Code.Up, _, _, _) => self.picked.set(suggest.wrapped_step(self.picked.get(), total, false))
+            keys.Event.Key(keys.Code.Down, _, _, _) => self.picked.set(suggest.wrapped_step(self.picked.get(), total, true))
+            keys.Event.Key(keys.Code.Tab, _, _, false) => self.take_pick()
+            keys.Event.Key(keys.Code.Enter, false, false, false) =>
+                let is_command = self.picks.get()[self.picked.get()].name.starts_with("/")
+                self.take_pick()
+                if is_command:
+                    self.submit(self.ed.get().text().trim())
+                    return true
+            _ => return false
+        self.draw("")
+        return true
+
+    fn escape(self):
+        let text = self.ed.get().text()
+        if self.help.get():
+            self.help.set(false)
+        elif not self.picks.get().is_empty():
+            self.hidden.set(text)
+            self.picks.set([])
+        elif self.halt.get().is_some():
+            self.interrupt()
+        elif text != "" and self.notice.get() == clear_hint():
+            self.notice.set("")
+            self.clear_input()
+        elif text != "":
+            self.say_briefly(clear_hint())
+        elif self.shell.get():
+            self.set_shell(false)
+        self.draw("")
+
+    fn clear_input(self):
+        let gone = self.wipe()
+        var ed = self.ed.get()
+        let last = ed.finish()
+        self.ed.set(ed)
+        self.set_shell(false)
+        self.picks.set([])
+        io.write(gone)
+
+    fn special_key(self, e: keys.Event) -> bool:
+        let empty = self.ed.get().text() == ""
+        match e:
+            keys.Event.Key(keys.Code.Esc, _, _, _) =>
+                self.escape()
+                return true
+            keys.Event.Key(keys.Code.Tab, _, _, true) =>
+                self.cycle()
+                return true
+            _ => pass
+        if self.pick_key(e):
+            return true
+        if not empty:
+            return false
+        match e:
+            keys.Event.Key(keys.Code.Char('?'), false, _, _) => self.help.set(not self.help.get())
+            keys.Event.Key(keys.Code.Char('!'), false, _, _) => self.set_shell(true)
+            keys.Event.Key(keys.Code.Backspace, _, _, _) =>
+                self.set_shell(false)
+                self.help.set(false)
+            _ => return false
+        self.draw("")
+        return true
+
     fn key(self, e: keys.Event):
+        if self.pager.get().is_some():
+            self.pager_key(e)
+            return
         match self.asking.get():
             Some(ask) =>
                 self.menu_key(ask, e)
                 return
             None => pass
         match e:
-            keys.Event.Key(keys.Code.Esc, _, _, _) => self.interrupt()
+            keys.Event.Key(keys.Code.Char('o'), true, _, _) =>
+                self.open_pager()
+                return
             _ => pass
         if not self.prompting.get():
             match e:
-                keys.Event.Key(keys.Code.Char('c'), true, _, _) => self.interrupt()
+                keys.Event.Key(keys.Code.Char('c'), true, _, _) | keys.Event.Key(keys.Code.Esc, _, _, _) => self.interrupt()
                 _ => pass
+            return
+        if not self.ed.get().search and self.special_key(e):
             return
         var ed = self.ed.get()
         let before = ed.text()
         let outcome = ed.handle(e)
-        self.ed.set(ed)
+        let edited = ed
+        self.ed.set(edited)
+        if ed.text() != before:
+            self.help.set(false)
+        match e:
+            keys.Event.Key(keys.Code.Up, _, _, _) | keys.Event.Key(keys.Code.Down, _, _, _) => self.hidden.set(ed.text())
+            _ => pass
+        self.find_picks()
         match outcome:
             editor.Outcome.Continue => self.draw("")
             editor.Outcome.Submitted(text) => self.submit(text)
             editor.Outcome.Eof => self.lines.send(Input.Closed)
-            editor.Outcome.Interrupted =>
-                let idle = self.halt.get().is_none()
-                let gone = self.wipe()
-                var fresh = self.ed.get()
-                let last = fresh.finish()
-                self.ed.set(fresh)
-                io.write(gone)
-                self.interrupt()
-                self.draw(self.dim("  /exit or Ctrl+D quits") + "\n" if idle and before == "" else "")
+            editor.Outcome.Interrupted => self.stop_or_leave(before)
+
+    fn stop_or_leave(self, typed: str):
+        let again = self.notice.get() == exit_hint()
+        self.clear_input()
+        if self.halt.get().is_some():
+            self.interrupt()
+        elif typed == "" and again:
+            self.lines.send(Input.Closed)
+        elif typed == "":
+            self.say_briefly(exit_hint())
+        self.draw("")
 
     fn set_busy(self, what: str):
         self.busy.set(what)
@@ -308,13 +631,28 @@ impl Screen:
     fn end(self):
         self.halt.set(None)
         self.tail.set("")
+        self.steps.set([])
         self.set_busy("")
 
-    fn choose(self, question: list[str], options: list[str]) -> task.Task[int]:
-        return choose(self, question, options)
+    fn worked(self):
+        let seconds = (time.now_ms() - self.since.get()) / 1000
+        if self.since.get() > 0 and seconds > 0:
+            self.out("\n" + self.dim(f"✻ Worked for {lasting(seconds)}"))
+
+    fn choose(self, ask: Ask) -> task.Task[int]:
+        return choose(self, ask)
+
+    fn first_unless_typing(self, last: int) -> int:
+        return 0 if self.ed.get().text() == "" else last
 
     fn permit(self, command: str) -> task.Task[bool]:
         return permit(self, command)
+
+    fn permit_edit(self, name: str, patch: str) -> task.Task[bool]:
+        return permit_edit(self, name, patch)
+
+    fn proceed(self) -> task.Task[bool]:
+        return proceed(self)
 
     fn read(self) -> task.Task[()]:
         return read_plain(self)
@@ -333,10 +671,11 @@ impl Screen:
 
     fn text_block(self, text: str, first: bool) -> str:
         var out = ""
-        var lead = "\n" + self.accent("● ") if first else "  "
+        var lead = "\n● " if first else "  "
         for line in text.strip_suffix("\n").unwrap_or(text).split("\n"):
-            out += lead + self.styled(line) + "\n"
-            lead = "  "
+            for row in suggest.flow(self.styled(line), columns() - 3):
+                out += lead + row + "\n"
+                lead = "  "
         return out
 
     fn styled(self, line: str) -> str:
@@ -390,7 +729,13 @@ impl Screen:
         for i in range(lines.len() if lines.len() <= count else count):
             out += ("  ⎿  " if i == 0 else "     ") + self.paint(code, fit(lines[i], columns() - 6)) + "\n"
         if lines.len() > count:
-            out += "     " + self.dim(f"… +{lines.len() - count} lines") + "\n"
+            out += "     " + self.dim(more(lines.len() - count, self.tty)) + "\n"
+        return out
+
+    fn whole(self, text: str, code: str) -> str:
+        var out = ""
+        for row in wrap(without_end(printable(text)), columns() - 7):
+            out += ("  ⎿  " if out == "" else "     ") + self.paint(code, row) + "\n"
         return out
 
     fn patch(self, patch: str, count: int) -> str:
@@ -411,19 +756,19 @@ impl Screen:
             if shown > count:
                 continue
             let at = old if line.starts_with("-") else new
-            let row = fit(f"{" ".repeat(5 - f"{at}".len() if at < 100000 else 0)}{at} {line}", columns() - 6)
-            if line.starts_with("-"):
-                out += "     " + self.paint("48;5;52", row) + "\n"
+            let number = f"{" ".repeat(5 - f"{at}".len() if at < 100000 else 0)}{at} "
+            let pieces = wrap(line, columns() - 7 - number.len())
+            let code = "48;5;52" if line.starts_with("-") else "48;5;22" if line.starts_with("+") else "2"
+            for i in range(pieces.len()):
+                let row = (number if i == 0 else " ".repeat(number.len() + 1)) + pieces[i]
+                let space = columns() - 6 - width.of_str(row)
+                out += "     " + self.paint(code, row + (" ".repeat(space) if self.color and code != "2" and space > 0 else "")) + "\n"
+            if not line.starts_with("+"):
                 old += 1
-            elif line.starts_with("+"):
-                out += "     " + self.paint("48;5;22", row) + "\n"
-                new += 1
-            else:
-                out += "     " + self.dim(row) + "\n"
-                old += 1
+            if not line.starts_with("-"):
                 new += 1
         if shown > count:
-            out += "     " + self.dim(f"… +{shown - count} lines") + "\n"
+            out += "     " + self.dim(more(shown - count, self.tty)) + "\n"
         return out
 
     fn footer(self, reason: str) -> str:
@@ -448,30 +793,45 @@ impl Screen:
                 self.edited.set([])
                 self.verified.set(None)
                 self.streamed.set("")
+                self.steps.set([])
             "llm" =>
                 let timings = json.get(e, "timings").unwrap_or(json.Value.Null)
                 self.used.set(ui.int_at(timings, "prompt_n") + ui.int_at(timings, "cache_n") + ui.int_at(timings, "predicted_n"))
-            "plan" => self.draw(self.bold("● Plan") + "\n" + self.block(ui.text_at(e, "text"), 20, "0"))
+            "plan" => self.draw("\n" + self.accent("● ") + self.bold("Plan") + "\n" + self.whole(ui.text_at(e, "text"), "0"))
             "progress" =>
-                let steps = ui.list_at(e, "steps").map(fn(s): s.replace("[x]", "☒").replace("[ ]", "☐").replace("[-]", "–"))
-                self.draw(self.block(steps.join("\n"), 10, "2"))
+                let steps = ui.list_at(e, "steps").map(fn(s): s.replace("[x]", "✔").replace("[ ]", "◻").replace("[-]", "–"))
+                self.draw("" if self.tty else self.block(steps.join("\n"), 10, "2"))
+                self.steps.set(steps)
+                self.draw("")
+            "attached" =>
+                for name in ui.list_at(e, "files"):
+                    self.draw("  ⎿  " + self.dim(f"Read {printable(name)}") + "\n")
             "lessons" => self.note(f"· {ui.list_at(e, "lessons").len()} lesson(s) from .agent/lessons.md apply to this request")
             "retrieved" => self.note(f"· search terms: {ui.list_at(e, "keywords").join(", ")} → {ui.list_at(e, "files").join(", ")}")
             "compacted" => self.note(f"✻ Compacted the conversation (~{ui.int_at(e, "tokens_before")} tokens) into a summary")
             "advice" =>
                 let text = ui.text_at(e, "text")
                 if text != "":
-                    self.draw(self.accent("✦ ") + self.bold("Advice from the cloud advisor") + "\n" + self.block(text, 30, "0"))
+                    let head = self.accent("✦ ") + self.bold("Advice from the cloud advisor") + "\n"
+                    self.draw_full(head + self.block(text, 30, "0"), head + self.whole(text, "0"))
                 else:
                     self.note(f"advisor: {ui.text_at(e, "note")}")
             "tool_call" => self.called(json.get(e, "call").unwrap_or(json.Value.Null))
-            "denied" => self.draw(self.block("denied", 1, "33"))
-            "tool_result" => self.draw(self.result(ui.text_at(e, "tool"), ui.text_at(e, "text"), ui.bool_at(e, "is_error")))
+            "denied" => self.draw(self.settle(false) + self.block("denied", 1, "33"))
+            "tool_result" =>
+                let tool = ui.text_at(e, "tool")
+                let text = ui.text_at(e, "text")
+                let failed = ui.bool_at(e, "is_error")
+                let head = self.settle(not failed)
+                self.draw_full(head + self.result(tool, text, failed), head + (self.whole(text, "31" if failed else "2") if tool != "edit" or failed else ""))
             "edited" =>
                 let file = ui.text_at(e, "path")
                 if not self.edited.get().contains(file):
                     self.edited.update(fn(v: inout list[str]): v.push(file))
-                self.draw(self.patch(ui.text_at(e, "diff"), 40))
+                var head = self.settle(true)
+                if self.tty and not head.contains(printable(file)):
+                    head += "\n" + self.green("● ") + self.titled(f"{"Create" if json.get(e, "before") == Some(json.Value.Null) else "Update"}({printable(file)})") + "\n"
+                self.draw_full(head + self.patch(ui.text_at(e, "diff"), 40), head + self.patch(ui.text_at(e, "diff"), 1000000))
             "verify" =>
                 let ok = ui.bool_at(e, "ok")
                 self.verified.set(Some(ok))
@@ -480,7 +840,8 @@ impl Screen:
                     self.out("\n" + self.green("✓ ") + self.dim(f"verify `{command}`"))
                 else:
                     self.streamed.set("")
-                    self.draw("\n" + self.red("✗ ") + f"verify `{command}`\n" + self.block(ui.text_at(e, "output"), 12, "31"))
+                    let head = "\n" + self.red("✗ ") + f"verify `{command}`\n"
+                    self.draw_full(head + self.block(ui.text_at(e, "output"), 12, "31"), head + self.whole(ui.text_at(e, "output"), "31"))
             "done" =>
                 self.finish_text(ui.text_at(e, "summary"))
                 self.streamed.set("")
@@ -490,7 +851,7 @@ impl Screen:
             "failed" =>
                 self.tail.set("")
                 self.streamed.set("")
-                self.out("\n" + self.footer(ui.text_at(e, "reason")))
+                self.out(self.settle(false) + "\n" + self.footer(ui.text_at(e, "reason")))
             _ => pass
 
     fn called(self, call: json.Value):
@@ -498,12 +859,23 @@ impl Screen:
             self.finish_text(ui.text_at(json.get(call, "args").unwrap_or(json.Value.Null), "summary"))
             return
         let (name, arg) = label(call)
-        self.out("\n" + self.accent("● ") + self.bold(name) + (f"({printable(arg)})" if arg != "" else ""))
+        self.call.set(printable(name + (f"({arg})" if arg != "" else "")).replace("\n", " "))
+        self.draw("" if self.tty else self.settle(true))
+
+    fn settle(self, ok: bool) -> str:
+        let text = self.call.replace("")
+        if text == "":
+            return ""
+        let rows = suggest.flow(text, columns() - 3)
+        var out = "\n" + (self.green("● ") if ok else self.red("● ")) + self.titled(rows[0]) + "\n"
+        for row in rows.slice(1, rows.len() if rows.len() < 3 else 3):
+            out += "  " + row + "\n"
+        return out
 
     fn result(self, tool: str, text: str, is_error: bool) -> str:
         if is_error:
             return self.block(text, 8, "31")
-        if tool == "edit":
+        if tool == "edit" or tool == "code" and text.contains("\nedited "):
             return ""
         if tool == "read_file":
             return self.block("Read " + counted(text.lines().filter(fn(l): l.contains("| ")).len(), "line"), 1, "2")
@@ -533,6 +905,7 @@ impl Screen:
         self.draw("")
 
     fn pause(self):
+        self.close_pager()
         self.paused.set(true)
         if not self.tty:
             return
@@ -560,7 +933,10 @@ fn label(call: json.Value) -> (str, str):
 
 async fn tick(s: Screen):
     while s.tty:
-        if s.busy.get() != "" and s.asking.get().is_none() and not s.paused.get():
+        if s.notice.get() != "" and time.now_ms() > s.notice_end.get():
+            s.notice.set("")
+            s.draw("")
+        if s.busy.get() != "" and s.asking.get().is_none() and s.pager.get().is_none() and not s.paused.get():
             s.frame.set((s.frame.get() + 1) % 1000000)
             s.draw("")
         await task.sleep_ms(120)
@@ -578,19 +954,28 @@ async fn read_plain(s: Screen):
                 Some(line) => s.lines.send(Input.Line(line))
                 None => s.lines.send(Input.Closed)
 
-async fn choose(s: Screen, question: list[str], options: list[str]) -> int:
+async fn choose(s: Screen, ask: Ask) -> int:
     let busy = s.busy.get()
     s.busy.set("")
-    var picked = options.len() - 1
+    s.close_pager()
+    var picked = ask.options.len() - 1
     if s.tty:
         let (tx, rx) = thread.channel[int]()
-        s.asking.set(Some(Ask(question=question, options=options, at=picked, since=time.now_ms(), reply=tx)))
+        var shown = ask
+        shown.since = time.now_ms()
+        shown.reply = tx
+        s.asking.set(Some(shown))
         s.draw("")
         picked = await rx.recv()
     else:
         let (tx, rx) = thread.channel[Option[str]]()
         s.typed.set(Some(tx))
-        s.draw("? " + printable(question.join("\n")) + " [y/N] ")
+        var what: list[str] = []
+        if ask.title != "":
+            what.push(ask.title)
+            what.extend(ask.body)
+        what.push(ask.question)
+        s.draw("? " + printable(what.join("\n")) + " [y/N] ")
         let screen = s
         let reader = read_plain(screen)
         if ["y", "yes"].contains((await rx.recv()).unwrap_or("").trim().to_lower()):
@@ -599,23 +984,50 @@ async fn choose(s: Screen, question: list[str], options: list[str]) -> int:
         s.set_busy(busy)
     return picked
 
+fn asking(title: str, body: list[str], question: str, options: list[str], at: int) -> Ask:
+    let (tx, rx) = thread.channel[int]()
+    return Ask(title=title, body=body, question=question, options=options, at=at, shift_tab=-1, since=0, reply=tx)
+
 async fn confirm(s: Screen, question: str) -> bool:
-    return (await s.choose([question], ["Yes", "No"])) == 0
+    return (await s.choose(asking("", [], question, ["Yes", "No"], 1))) == 0
 
 async fn permit(s: Screen, command: str) -> bool:
-    if s.accept_all.get() or s.accepted.get().contains(command):
+    if s.mode.get() == "auto" or s.accepted.get().contains(command):
         return true
-    var rows = wrap(command, columns() - 6)
-    if rows.len() > 12:
-        s.out(printable(command))
-        rows = rows.slice(0, 12)
-        rows.push("… (full command above)")
-    var question = ["Run this command?"]
-    question.extend(rows.map(fn(r): "  " + r))
-    let picked = await s.choose(question, ["Yes", "Yes, and don't ask again for this command in this session", "No"])
+    let rows = shortened(s, wrap(command, columns() - 6).map(fn(r): "   " + r))
+    let picked = await s.choose(asking("Bash command", rows, "Do you want to proceed?", ["Yes", "Yes, and don't ask again for this command in this session", "No"], s.first_unless_typing(2)))
     if picked == 1:
         s.accepted.update(fn(v: inout list[str]): v.push(command))
     return picked <= 1
+
+fn shortened(s: Screen, rows: list[str]) -> list[str]:
+    let room = height() - 14 if height() > 18 else 4
+    if rows.len() <= room or not s.tty:
+        return rows
+    s.draw("\n" + rows.join("\n") + "\n")
+    var out = rows.slice(0, room)
+    out.push(s.dim(f"   … +{rows.len() - room} lines, all shown above"))
+    return out
+
+async fn permit_edit(s: Screen, name: str, patch: str) -> bool:
+    if ["edits", "auto"].contains(s.mode.get()):
+        return true
+    let rows = shortened(s, without_end(s.patch(patch, 1000000)).split("\n"))
+    let file = printable(name)
+    var ask = asking(f"Edit file {file}", rows, f"Do you want to make this edit to {file}?", ["Yes", "Yes, allow all edits during this session (shift+tab)", "No"], s.first_unless_typing(2))
+    ask.shift_tab = 1
+    let picked = await s.choose(ask)
+    if picked == 1:
+        s.set_mode("edits")
+    return picked <= 1
+
+async fn proceed(s: Screen) -> bool:
+    if s.mode.get() != "plan":
+        return true
+    let picked = await s.choose(asking("Ready to code?", ["   The plan is shown above."], "Would you like to proceed?", ["Yes, and auto-accept edits", "Yes, and manually approve edits", "No, keep planning"], s.first_unless_typing(2)))
+    if picked < 2:
+        s.set_mode("edits" if picked == 0 else "manual")
+    return picked < 2
 
 async fn advise(s: Screen, cfg: config.Config, q: outbound.Question) -> Option[str]:
     let who = advisor.chosen(cfg)
@@ -649,8 +1061,8 @@ async fn send(s: Screen, cfg: config.Config, question: str) -> Option[str]:
             return None
 
 fn front(s: Screen, cfg: config.Config) -> ui.Ui:
-    let (shown, waiting, writing, permitting, advising) = (s, s, s, s, s)
-    return ui.Ui(show=fn(e): shown.show(e), busy=fn(what): waiting.set_busy(what), answer=fn(text): writing.stream(text), approve=fn(command): permit(permitting, command), advise=fn(q): advise(advising, cfg, q))
+    let (shown, waiting, writing, permitting, advising, editing, planning) = (s, s, s, s, s, s, s)
+    return ui.Ui(show=fn(e): shown.show(e), busy=fn(what): waiting.set_busy(what), answer=fn(text): writing.stream(text), approve=fn(command): permit(permitting, command), advise=fn(q): advise(advising, cfg, q), edit=fn(name, patch): permit_edit(editing, name, patch), proceed=fn(_): proceed(planning))
 
 fn started(s: Screen, kb: term.Keyboard) -> task.Task[()]:
     return pump(s, kb)
@@ -674,17 +1086,35 @@ fn history() -> list[str]:
 fn remember(text: str):
     let saved = fs.append_text(history_file(), json.to_str(json.Value.Str(text)) + "\n")
 
-fn matching(commands: list[str], typed: str) -> list[str]:
-    if not typed.starts_with("/") or typed.contains(" "):
-        return []
-    return commands.filter(fn(c): c.starts_with(typed))
+fn keep(v: inout list[str], text: str):
+    v.push(text)
+    if v.len() > 3000:
+        let gone = v.remove(0)
 
-fn completion(found: list[str], typed: str) -> str:
-    return found[0].slice(typed.len(), found[0].len()) if typed.len() > 1 and not found.is_empty() else ""
+fn transcript_rows(all: list[str], cells: int) -> list[str]:
+    var out: list[str] = []
+    for line in without_end(all.join("")).split("\n"):
+        out.extend(suggest.flow(line, cells))
+    return out
 
-fn set_commands(s: Screen, commands: list[str]):
-    var ed = s.ed.get()
-    let (all, hints) = (commands, commands)
-    ed.complete = fn(line: str, at: int): matching(all, line) if at == line.chars().len() else []
-    ed.hint = fn(line: str): completion(matching(hints, line), line)
-    s.ed.set(ed)
+fn text_of(cs: list[char]) -> str:
+    return cs.map(fn(c): f"{c}").join("")
+
+fn lasting(seconds: int) -> str:
+    return f"{seconds / 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
+
+fn more(lines: int, can_expand: bool) -> str:
+    return f"… +{lines} lines" + (" (ctrl+o to expand)" if can_expand else "")
+
+fn clear_hint() -> str:
+    return "Esc again to clear"
+
+fn exit_hint() -> str:
+    return "Press Ctrl-C again to exit"
+
+fn mode_label(mode: str) -> (str, str):
+    match mode:
+        "manual" => return ("⏸ manual mode on", "2")
+        "plan" => return ("⏸ plan mode on", "38;5;73")
+        "auto" => return ("⏵⏵ accept-all on", "38;5;204")
+        _ => return ("⏵⏵ accept edits on", "38;5;141")
