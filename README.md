@@ -35,6 +35,9 @@ It looks and works like Claude Code: type a task, follow up in the same conversa
   before commands, *plan* reads files, shows a plan and waits for your answer before it changes anything.
   `/accept-all` runs everything without asking and adds that mode to the cycle.
 - Ctrl+O opens the full transcript, with the results that are shortened on the screen.
+- **`/tui fullscreen`** keeps the input at the bottom of the window, and the conversation scrolls above it: mouse wheel or
+  PgUp/PgDn, Ctrl+Home for the start, Ctrl+End for the latest, Ctrl+L to redraw. The choice is saved; `/tui default` goes back.
+  The conversation is printed to the normal window when you leave. Mouse clicks do nothing; select text as usual in your terminal.
 - Esc or Ctrl+C cancels the running task. Prompts typed while a task runs wait in a queue. Esc twice clears the input,
   Ctrl+C twice exits.
 - Shift+Enter, or `\` at the end of a line, adds a line. ↑/↓ recall earlier prompts (saved in
