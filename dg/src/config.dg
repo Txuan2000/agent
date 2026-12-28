@@ -1,3 +1,4 @@
+import hooks
 import std.fs
 import std.json
 import std.os
@@ -48,10 +49,11 @@ struct Config:
     rc_relay: str
     rc_stun: list[str]
     named: str
+    hooks: list[hooks.Hook]
     serve: Serve
 
 fn defaults() -> Config:
-    return Config(server="http://127.0.0.1:8080", model="", api_key=None, openai=false, max_turns=25, db=path.join(user_dir(), "agent.db"), allow=["git status", "git diff", "git log", "pwd"], accept_all=false, bash="", run_timeout_secs=120, verify=None, verify_asks=false, max_verify_attempts=3, context_limit=0, compact_at=0, repo_map=true, code_mode=true, plan=false, auto_plan=true, retrieval="auto", read_only_dirs=[], read_all=false, cloud=false, cloud_mask=[], advisor="auto", advisor_cmd=[], rc_relay="", rc_stun=[], named="", serve=default_serve())
+    return Config(server="http://127.0.0.1:8080", model="", api_key=None, openai=false, max_turns=25, db=path.join(user_dir(), "agent.db"), allow=["git status", "git diff", "git log", "pwd"], accept_all=false, bash="", run_timeout_secs=120, verify=None, verify_asks=false, max_verify_attempts=3, context_limit=0, compact_at=0, repo_map=true, code_mode=true, plan=false, auto_plan=true, retrieval="auto", read_only_dirs=[], read_all=false, cloud=false, cloud_mask=[], advisor="auto", advisor_cmd=[], rc_relay="", rc_stun=[], named="", hooks=[], serve=default_serve())
 
 fn default_serve() -> Serve:
     return Serve(bin="llama-server", model="", device="", gpu_layers=99, ctx=16384, parallel=1, flash_attn=true, kv_cache="q8_0", cache_ram_mb=512, mmap=false, ctx_checkpoints=4, extra=[])
@@ -302,10 +304,14 @@ fn refused_keys(root: str) -> Result[list[str], str]:
     let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
     return Ok(known_keys().filter(fn(k): repo.contains(k) and not repo_keys().contains(k)))
 
+fn hooks_file() -> str:
+    return path.join(user_dir(), "hooks.json")
+
 fn load(root: str) -> Result[Config, str]:
     let user = read_table(path.join(user_dir(), "config.toml"))?
     let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
     unknown_key(repo, known_keys())?
     var cfg = resolve(overlay(user, repo), load_providers())?
     cfg.verify_asks = repo.contains("verify")
+    cfg.hooks = hooks.parse(read_optional(hooks_file())?).map_err(fn(e): f"invalid {hooks_file()}: {e}")?
     return Ok(cfg)

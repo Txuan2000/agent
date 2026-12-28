@@ -6,6 +6,7 @@ import context
 import edit
 import eval
 import git
+import hooks
 import model
 import lessons
 import outbound
@@ -546,6 +547,8 @@ fn scripted(body: str) -> str:
             replies.push(call("run", [("command", ui.text("cargo check" if i % 2 == 0 else "make all"))]))
     elif body.contains("plan it first"):
         replies = [call("read_file", [("path", ui.text("word.txt"))]), change("plum", "early"), "1. change the word"]
+    elif body.contains("answer twice"):
+        replies = [done_with("one"), done_with("two")]
     elif body.contains("go around"):
         replies = [call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", [])]
     return replies[turn] if turn < replies.len() else done_with("out of script")
@@ -608,6 +611,20 @@ async fn whole_tasks():
             assert_eq(kept.outcome, agent.Outcome.Done(agent.plan_kept()))
             assert_eq(kinds(seen), "start llm tool_call tool_result llm llm plan done")
             assert_eq(fs.read_text(word), Ok("the secret word is plum\n"))
+
+            seen.set([])
+            var watched = cfg
+            watched.hooks = [hook("UserPromptSubmit", "", "echo remember the rule"), hook("Stop", "", "grep -q '\"stop_hook_active\":true' || { echo say it again >&2; exit 2; }")]
+            let (held, listening, place7) = (watched, recorder(seen, false), root)
+            let twice = await agent.ask(held, place7, [], "answer twice", listening, stop.fresh())
+            assert_eq(twice.outcome, agent.Outcome.Done("two"))
+            assert_eq(kinds(seen), "start llm tool_call hook llm tool_call done")
+            assert(twice.msgs.any(fn(m): m.content.contains("remember the rule")) and twice.msgs.any(fn(m): m.content.contains("say it again")))
+            var closed = cfg
+            closed.hooks = [hook("UserPromptSubmit", "", "echo not today >&2; exit 2")]
+            let (shut, silent, place8) = (closed, recorder(rc([]), false), root)
+            let refused = await agent.ask(shut, place8, [], "answer twice", silent, stop.fresh())
+            assert_eq((refused.outcome, refused.msgs.len()), (agent.Outcome.Failed("blocked by a hook: not today"), 0))
 
             var limited = cfg
             limited.max_verify_attempts = 1
@@ -1187,3 +1204,96 @@ async fn moved_under(file: str) -> bool:
         return false
     let first = fs.read_text(file).unwrap_or("").lines()[0]
     return fs.write_text(file, first + "\nsomeone else\n").is_ok()
+
+fn hook(event: str, matcher: str, command: str) -> hooks.Hook:
+    return hooks.Hook(event=event, matcher=matcher, command=command, seconds=20)
+
+@test
+fn hooks_file_is_checked():
+    let good = "{\"hooks\": {\"PreToolUse\": [{\"matcher\": \"Edit|Write\", \"hooks\": [{\"type\": \"command\", \"command\": \"a\", \"timeout\": 5}, {\"type\": \"command\", \"command\": \"b\"}]}], \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"c\"}]}]}}"
+    let found = hooks.parse(good).unwrap_or([])
+    assert_eq(found.map(fn(h): (h.event, h.matcher, h.command, h.seconds)), [("PreToolUse", "Edit|Write", "a", 5), ("PreToolUse", "Edit|Write", "b", 60), ("Stop", "", "c", 60)])
+    assert_eq(hooks.parse(""), Ok([]))
+    for bad in ["{", "[]", "{}", good.replace("Stop", "SessionEnd"), good.replace("Edit|Write", "("), good.replace("\"command\", \"command\": \"a\"", "\"prompt\", \"command\": \"a\""), good.replace(": 5", ": 0"), good.replace(": 5", ": 601"), good.replace("timeout", "async"), good.replace("\"b\"", "\" \"")]:
+        assert(hooks.parse(bad).is_err(), bad)
+    let writes = found[0]
+    assert(hooks.applies(writes, "PreToolUse", "Edit") and hooks.applies(writes, "PreToolUse", "Write"))
+    assert(not hooks.applies(writes, "PostToolUse", "Edit") and not hooks.applies(writes, "PreToolUse", "Bash") and not hooks.applies(writes, "PreToolUse", "Edits"))
+    assert(hooks.applies(hook("PreToolUse", "", "x"), "PreToolUse", "Bash"))
+    let root = fixture("test-hooks-file")
+    assert(fs.create_dir_all(path.join(root, ".agent")).is_ok())
+    assert(fs.write_text(path.join(root, ".agent/hooks.json"), good.replace("\"a\"", "\"from the repo\"")).is_ok())
+    match config.load(root):
+        Err(e) => panic(e)
+        Ok(cfg) => assert(not cfg.hooks.any(fn(h): h.command == "from the repo"))
+
+@test
+fn hook_answers():
+    let read = fn(event: str, code: int, out: str, err: str): hooks.verdict(event, code, out, err)
+    assert_eq(read("PreToolUse", 2, "", "no\n"), hooks.refusal("no"))
+    assert_eq(read("PreToolUse", 0, "plain", ""), hooks.quiet())
+    assert_eq(read("UserPromptSubmit", 0, "plain\n", "").context, "plain")
+    let broken = read("PreToolUse", 1, "", "oops")
+    assert(not broken.blocked and broken.problem == "exit code 1: oops")
+    assert(read("PreToolUse", 0, "{bad", "").problem.contains("not valid JSON"))
+    let special = fn(inside: str): read("PreToolUse", 0, "{\"hookSpecificOutput\": {" + inside + "}}", "")
+    assert_eq(special("\"permissionDecision\": \"deny\", \"permissionDecisionReason\": \"why\""), hooks.refusal("why"))
+    assert(special("\"permissionDecision\": \"ask\"").blocked and special("\"updatedInput\": {}").blocked)
+    assert_eq(special("\"permissionDecision\": \"allow\""), hooks.quiet())
+    assert_eq(special("\"additionalContext\": \"note\"").context, "note")
+    assert_eq(read("PostToolUse", 0, "{\"decision\": \"block\", \"reason\": \"r\"}", ""), hooks.refusal("r"))
+    assert(read("PreToolUse", 0, "{\"continue\": false}", "").blocked and not read("Stop", 0, "{\"continue\": false}", "").blocked)
+
+@test
+async fn hooks_around_tools():
+    let root = fixture("test-hooks")
+    var cfg = test_config("", "build/test-hooks/agent.db", 1)
+    cfg.accept_all = true
+    cfg.hooks = [
+        hook("PreToolUse", "Bash", "grep -q 'rm ' && { echo no deleting >&2; exit 2; }; exit 0"),
+        hook("PreToolUse", "Edit|Write", "cat > \"$CLAUDE_PROJECT_DIR/pre.json\""),
+        hook("PreToolUse", "Write", "grep -q secret.txt && { echo keep out >&2; exit 2; }; exit 0"),
+        hook("PostToolUse", "Edit", "echo '# formatted' >> src/a.rs"),
+        hook("PostToolUse", "Write", "echo lint failed >&2; exit 2"),
+        hook("PostToolUse", "Bash", "exit 7"),
+    ]
+    let seen: Rc[list[json.Value]] = rc([])
+    let (place, settings) = (root, cfg)
+    var job = job_for(settings, place, "t")
+    job.screen = recorder(seen, false)
+    let file = path.join(root, "src/a.rs")
+    let first = fs.read_text(file).unwrap_or("").lines()[0]
+    let removed = await job.act(tools.Call.Run("rm src/a.rs"))
+    assert(not removed.ok and removed.text == "Blocked by a hook: no deleting" and fs.exists(file), removed.text)
+    assert(not (await job.act(tools.Call.Read("cat 'rm '"))).text.contains("exit code"))
+    let changed = await job.act(tools.Call.Edit("src/a.rs", first, "changed"))
+    assert(changed.ok and changed.text.contains("changed this file after the edit"), changed.text)
+    assert(fs.read_text(file).unwrap_or("").contains("# formatted"))
+    let sent = json.parse(fs.read_text(path.join(root, "pre.json")).unwrap_or("")).unwrap_or(json.Value.Null)
+    let input = json.get(sent, "tool_input").unwrap_or(json.Value.Null)
+    assert_eq((ui.text_at(sent, "hook_event_name"), ui.text_at(sent, "tool_name"), ui.text_at(input, "old_string"), ui.text_at(input, "new_string")), ("PreToolUse", "Edit", first, "changed"))
+    assert(ui.text_at(input, "file_path").ends_with("/src/a.rs"), ui.text_at(input, "file_path"))
+    let script = await job.act(tools.Call.Code("edit.create(\"ok.txt\", \"x\")\nedit.create(\"secret.txt\", \"x\")"))
+    assert(not script.ok and script.text.contains("lint failed") and script.text.contains("keep out"), script.text)
+    assert(fs.exists(path.join(root, "ok.txt")) and not fs.exists(path.join(root, "secret.txt")))
+    seen.set([])
+    assert((await job.act(tools.Call.Run("echo fine"))).ok)
+    assert_eq(kinds(seen), "hook")
+    let long = await job.act(tools.Call.Edit("big.txt", "", "đ".repeat(300000)))
+    assert(long.ok, tools.cut(long.text, 300))
+    job.log.db.close()
+    assert(undone(cfg, root).is_ok() and fs.read_text(file).unwrap_or("").starts_with(first))
+    var slow = cfg
+    slow.hooks = [hooks.Hook(event="PreToolUse", matcher="", command="sleep 30", seconds=1)]
+    let ignoring = slow
+    let waiting = job_for(slow, root, "t")
+    let began = time.now_ms()
+    assert((await waiting.act(tools.Call.Run("echo fine"))).ok and time.now_ms() - began < 8000)
+    waiting.log.db.close()
+    let halt = stop.fresh()
+    var stopped = job_for(ignoring, root, "t")
+    let firing = halt
+    stopped.halt = halt
+    let stopping = stop_later(firing, 200)
+    assert(not (await stopped.act(tools.Call.Run("touch late.txt"))).ok and not fs.exists(path.join(root, "late.txt")))
+    stopped.log.db.close()

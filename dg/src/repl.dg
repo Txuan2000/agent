@@ -46,6 +46,7 @@ fn builtin() -> list[Command]:
         ("/review", "", "ask the cloud advisor whether the last task's change does what it asked"),
         ("/lessons", "", "list the saved lessons (.agent/lessons.md)"),
         ("/skills", "", "list skills (.claude/skills, .claude/commands, here or in your home folder)"),
+        ("/hooks", "", "list your hooks: commands that run before or after the agent's actions"),
         ("/rc", "[relay-url|stop]", "control this session from a phone: opens a page with a QR code"),
         ("/read-all", "", "read-only access to any path on this drive for this session (secrets stay blocked)"),
         ("/serve", "[force]", "start llama-server with the [serve] settings (stops when you exit)"),
@@ -461,6 +462,11 @@ async fn command(r: Repl, line: str) -> bool:
             for l in all:
                 r.s.out("  - " + terminal.printable(l))
             r.s.note(path.join(r.root, ".agent/lessons.md") if not all.is_empty() else "no lessons yet: an approving /review (LGTM) offers one to save")
+        "/hooks" =>
+            let all = r.cfg.get().hooks
+            for h in all:
+                r.s.out("  " + r.s.accent(h.event) + (f" {terminal.printable(h.matcher)}" if h.matcher != "" else "") + "  " + r.s.dim(terminal.fit(terminal.printable(h.command).replace("\n", " "), 60)))
+            r.s.note(config.hooks_file() + ("" if not all.is_empty() else " has no hooks yet; see Hooks in the README"))
         "/skills" =>
             let all = skills.discover(r.root)
             for k in all:
