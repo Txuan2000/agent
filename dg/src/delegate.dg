@@ -333,6 +333,7 @@ async fn refresh(c: Copy, halt: stop.Stop) -> Result[int, str]:
         return Err(f"the project is too big to copy (more than {most_files()} files or 1 GB): add what is not source code to .gitignore")
     if fs.is_link(path.parent(c.dir)):
         return Err("the folder of the copy was replaced by a link")
+    fs.create_dir_all(path.parent(c.dir)).map_err(fn(e): config.error_text(e))?
     if in_copy(c, "").is_err() or names.any(fn(n): in_copy(c, n).is_err()):
         fs.remove_all(c.dir).map_err(fn(e): config.error_text(e))?
     var files: dict[str, str] = {}
