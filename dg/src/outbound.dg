@@ -1,6 +1,7 @@
 import store
 import tools
 import std.fs
+import std.ignore
 import std.path
 import std.process
 import std.regex
@@ -59,10 +60,13 @@ fn known_secrets(root: str) -> list[str]:
     for (name, value) in environment():
         if is_secret_name(name) and value.len() >= 6:
             found.push(value)
-    for name in fs.list_dir(root).unwrap_or([]):
-        let lower = name.to_lower()
-        if lower == ".env" or (lower.starts_with(".env.") and tools.is_denied(lower)):
-            found.extend(env_file_values(fs.read_text(path.join(root, name)).unwrap_or("")))
+    var options = ignore.options()
+    options.hidden = true
+    options.overrides = [".env", ".env.*", "*.env", ".envrc", "!.git", "!node_modules"]
+    options.limit = 200
+    for f in ignore.walk(root, options).unwrap_or([]):
+        if f.size <= 1000000 and tools.is_denied(f.rel):
+            found.extend(env_file_values(fs.read_text(f.path).unwrap_or("")))
     found.sort_by(fn(a, b): b.len() - a.len())
     return found
 
