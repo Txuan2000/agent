@@ -172,7 +172,11 @@ fn from_antigravity(e: json.Value) -> list[Step]:
             return []
         "result" =>
             let result = object_at(e, "result")
-            return [Ended(ui.text_at(result, "status") == "SUCCESS", first_text(result, ["response", "error", "status"]))]
+            let refused = config.items_at(result, "denied_actions").len()
+            let answer = ui.text_at(result, "response").trim()
+            if refused > 0 and answer == "":
+                return [Refused(refused), Ended(false, "it stopped because it needs a permission that nobody can give while it runs; allow the command in its own settings, or ask for the task without commands")]
+            return [Refused(refused), Ended(ui.text_at(result, "status") == "SUCCESS", first_text(result, ["response", "error", "status"]))]
         _ => return []
 
 fn steps(name: str, line: str) -> list[Step]:
@@ -194,6 +198,11 @@ fn without_dir(dir: str, text: str) -> str:
     let base = tools.slashes(dir)
     return text.replace(f"file:///{base}/", "").replace(f"/{base}/", "").replace(f"{base}/", "").replace(base.replace("/", "\\") + "\\", "")
 
+fn worded(w: Worker, task: str) -> str:
+    if w.name != "antigravity":
+        return task
+    return task + "\n\n(Use your file tools, not shell commands: a command that is not already allowed ends this run.)"
+
 async fn run(cfg: config.Config, root: str, w: Worker, session: str, task: str, show: owned fn(json.Value), halt: stop.Stop) -> Result[Report, str]:
     if halt.is_hit():
         return Err("cancelled")
@@ -203,7 +212,7 @@ async fn run(cfg: config.Config, root: str, w: Worker, session: str, task: str, 
     if not w.task_on_stdin:
         how.stdin = process.Wiring.Nothing
     var args = ["-c", "exec \"$@\"", "delegate"]
-    args.extend(arguments(w, session, task))
+    args.extend(arguments(w, session, worded(w, task)))
     match process.start(shell.bash(cfg), args, how):
         Err(_) => return Err(f"cannot start {w.command[0]}")
         Ok(child) =>

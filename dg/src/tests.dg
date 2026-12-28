@@ -1315,7 +1315,10 @@ fn other_agents_are_understood():
     assert_eq(delegate.steps("copilot", "{\"type\":\"result\",\"sessionId\":\"c\",\"exitCode\":1}"), [delegate.Step.Session("c"), delegate.Step.Ended(false, "")])
     assert_eq(delegate.steps("copilot", "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"glob\",\"arguments\":{\"pattern\":\"*.py\"}}}"), [delegate.Step.Did("Glob", "command", "*.py")])
     assert_eq(delegate.steps("antigravity", "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"edit_file\",\"tool_info\":{\"parameters\":{\"Path\":\"a.py\"}}}}"), [delegate.Step.Did("Edit_file", "path", "a.py")])
-    assert_eq(delegate.steps("antigravity", "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"bad\"}}"), [delegate.Step.Ended(false, "bad")])
+    assert_eq(delegate.steps("antigravity", "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"bad\"}}"), [delegate.Step.Refused(0), delegate.Step.Ended(false, "bad")])
+    match delegate.steps("antigravity", "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"\",\"denied_actions\":[{}]}}")[1]:
+        delegate.Step.Ended(ok, why) => assert(not ok and why.contains("permission"), why)
+        _ => panic("should end")
     assert_eq((delegate.short_path("D:\\p", "d:/p/src/a.py"), delegate.short_path("D:/p", "D:/pq/a.py"), delegate.short_path("D:/p", ".\\a.py")), ("src/a.py", "D:/pq/a.py", "a.py"))
     for w in delegate.workers():
         let fresh = delegate.arguments(w, "", "-x do it")
