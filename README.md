@@ -29,6 +29,7 @@ agent                      # in a project folder
 
 It looks and works like Claude Code: type a task, follow up in the same conversation (the prompt cache is reused).
 
+- `/model` opens a list of the models: ↑↓ or a number, Enter to switch, Esc to keep the current one.
 - `/` opens the list of commands, `@` the list of files (`@path` adds the file to the request), `!command` runs a bash
   command at once, `?` shows the shortcuts. ↑↓ choose, Tab or Enter accepts, Esc closes.
 - **Shift+Tab cycles the modes**: *manual* asks before every edit and command, *accept edits* (the default) asks only
@@ -37,7 +38,7 @@ It looks and works like Claude Code: type a task, follow up in the same conversa
 - Ctrl+O opens the full transcript, with the results that are shortened on the screen.
 - **`/tui fullscreen`** keeps the input at the bottom of the window, and the conversation scrolls above it: mouse wheel or
   PgUp/PgDn, Ctrl+Home for the start, Ctrl+End for the latest, Ctrl+L to redraw. The choice is saved; `/tui default` goes back.
-  The conversation is printed to the normal window when you leave. Mouse clicks do nothing; select text as usual in your terminal.
+  The conversation is printed to the normal window when you leave. The agent then gets the mouse: hold Shift to select text. Clicks do nothing.
 - Esc or Ctrl+C cancels the running task. Prompts typed while a task runs wait in a queue. Esc twice clears the input,
   Ctrl+C twice exits.
 - Shift+Enter, or `\` at the end of a line, adds a line. ↑/↓ recall earlier prompts (saved in

@@ -1,5 +1,6 @@
 import advisor
 import config
+import keyboard
 import outbound
 import stop
 import suggest
@@ -59,7 +60,7 @@ struct Screen:
     typed: Rc[Option[thread.Sender[Option[str]]]]
     reading: Rc[bool]
     paused: Rc[bool]
-    kb: Rc[Option[term.Keyboard]]
+    kb: Rc[Option[keyboard.Keyboard]]
     pumping: Rc[Option[task.Task[()]]]
     root: Rc[str]
     commands: Rc[list[suggest.Pick]]
@@ -83,10 +84,9 @@ struct Screen:
     laid: Rc[list[str]]
     laid_cols: Rc[int]
     top: Rc[int]
-    rolled: Rc[int]
 
 fn screen(lines: thread.Sender[Input], tty: bool, prompting: bool) -> Screen:
-    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("❯ ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), mode=rc("edits"), offers_auto=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None), root=rc(""), commands=rc([]), files=rc(None), picks=rc([]), picked=rc(0), hidden=rc(""), shell=rc(false), help=rc(false), example=rc(true), notice=rc(""), notice_end=rc(0), call=rc(""), steps=rc([]), queue=rc([]), transcript=rc([]), pager=rc(None), held=rc(""), full=rc(false), shown=rc([]), laid=rc([]), laid_cols=rc(0), top=rc(-1), rolled=rc(0))
+    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("❯ ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), mode=rc("edits"), offers_auto=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None), root=rc(""), commands=rc([]), files=rc(None), picks=rc([]), picked=rc(0), hidden=rc(""), shell=rc(false), help=rc(false), example=rc(true), notice=rc(""), notice_end=rc(0), call=rc(""), steps=rc([]), queue=rc([]), transcript=rc([]), pager=rc(None), held=rc(""), full=rc(false), shown=rc([]), laid=rc([]), laid_cols=rc(0), top=rc(-1))
 
 fn columns() -> int:
     match term.size():
@@ -270,26 +270,16 @@ impl Screen:
             _ => return false
         return true
 
-    fn arrow(self, step: int):
-        let before = self.rolled.get()
-        if before * step < 0:
-            self.settle_arrows()
-        self.rolled.set(self.rolled.get() + step)
-        if self.rolled.get() == step:
-            let waiting = self.arrows_later()
-
-    fn arrows_later(self) -> task.Task[()]:
-        return settle_soon(self)
-
-    fn settle_arrows(self):
-        let steps = self.rolled.replace(0)
-        if steps == 1 or steps == -1:
-            self.act(keys.Event.Key(keys.Code.Down if steps > 0 else keys.Code.Up, false, false, false))
-        elif steps != 0:
-            self.scroll(steps)
+    fn wheel(self, rows: int):
+        if self.pager.get().is_some():
+            self.turn_page(rows)
+        elif self.full.get():
+            self.scroll(rows)
 
     fn enter_full(self):
-        io.write("\u{1b}[?1049h\u{1b}[?1007h\u{1b}[2J")
+        io.write("\u{1b}[?1049h\u{1b}[2J")
+        io.flush()
+        let seen = keyboard.set_mouse(true)
 
     fn set_full(self, on: bool):
         if not self.tty or on == self.full.get():
@@ -303,6 +293,7 @@ impl Screen:
         else:
             let gone = self.wipe()
             self.full.set(false)
+            let ended = keyboard.set_mouse(false)
             io.write("\u{1b}[?1049l" + self.shown.get().join(""))
         self.draw("")
 
@@ -399,12 +390,17 @@ impl Screen:
             rows.push(" " + self.paint("1;38;5;147", fit(ask.title, cols - 2)))
             rows.push("")
             rows.extend(ask.body)
-            rows.push("")
+            if not ask.body.is_empty():
+                rows.push("")
         for line in wrap(ask.question, cols - 3):
             rows.push(" " + line)
-        for i in range(ask.options.len()):
+        let total = ask.options.len()
+        let from = suggest.window_start(ask.at, total, 9)
+        let end = from + 9 if from + 9 < total else total
+        for i in range(from, end):
             let label = f"{i + 1}. {fit(ask.options[i], cols - 8)}"
-            rows.push(self.paint("38;5;147", f" ❯ {label}") if i == ask.at else f"   {label}")
+            let edge = "↑" if i == from and from > 0 else "↓" if i == end - 1 and end < total else " "
+            rows.push(self.paint("38;5;147", f" ❯ {label}") if i == ask.at else f" {edge} {label}")
         rows.push("")
         rows.push(self.dim(" ↑↓ to choose · Enter to confirm · Esc to cancel"))
         return rows
@@ -484,6 +480,9 @@ impl Screen:
                 self.close_pager()
                 return
             _ => pass
+        self.turn_page(move)
+
+    fn turn_page(self, move: int):
         let (rows, at, last) = self.page_at(move)
         self.pager.set(Some(-1 if at == last else at))
         self.page()
@@ -690,20 +689,8 @@ impl Screen:
             self.pager_key(e)
             return
         if self.full.get():
-            match e:
-                keys.Event.Key(keys.Code.Up, false, false, false) =>
-                    self.arrow(-1)
-                    return
-                keys.Event.Key(keys.Code.Down, false, false, false) =>
-                    self.arrow(1)
-                    return
-                _ => pass
-            self.settle_arrows()
             if self.scroll_key(e):
                 return
-        self.act(e)
-
-    fn act(self, e: keys.Event):
         match self.asking.get():
             Some(ask) =>
                 self.menu_key(ask, e)
@@ -787,6 +774,9 @@ impl Screen:
 
     fn proceed(self) -> task.Task[bool]:
         return proceed(self)
+
+    fn pick_one(self, title: str, question: str, options: list[str], at: int) -> task.Task[Option[int]]:
+        return pick_one(self, title, question, options, at)
 
     fn read(self) -> task.Task[()]:
         return read_plain(self)
@@ -1040,7 +1030,8 @@ impl Screen:
         self.paused.set(false)
         match term.open():
             None => self.lines.send(Input.Closed)
-            Some(kb) =>
+            Some(opened) =>
+                let kb = keyboard.on(opened)
                 self.kb.set(Some(kb))
                 self.pumping.set(Some(started(self, kb)))
         if self.full.get():
@@ -1086,10 +1077,6 @@ async fn tick(s: Screen):
             s.draw("")
         await task.sleep_ms(120)
 
-async fn settle_soon(s: Screen):
-    await task.sleep_ms(10)
-    s.settle_arrows()
-
 async fn read_plain(s: Screen):
     if s.reading.get():
         return
@@ -1132,6 +1119,12 @@ async fn choose(s: Screen, ask: Ask) -> int:
     if busy != "":
         s.set_busy(busy)
     return picked
+
+async fn pick_one(s: Screen, title: str, question: str, options: list[str], at: int) -> Option[int]:
+    var all = options
+    all.push("Cancel")
+    let picked = await s.choose(asking(title, [], question, all, at))
+    return Some(picked) if picked < options.len() else None
 
 fn asking(title: str, body: list[str], question: str, options: list[str], at: int) -> Ask:
     let (tx, rx) = thread.channel[int]()
@@ -1213,15 +1206,19 @@ fn front(s: Screen, cfg: config.Config) -> ui.Ui:
     let (shown, waiting, writing, permitting, advising, editing, planning) = (s, s, s, s, s, s, s)
     return ui.Ui(show=fn(e): shown.show(e), busy=fn(what): waiting.set_busy(what), answer=fn(text): writing.stream(text), approve=fn(command): permit(permitting, command), advise=fn(q): advise(advising, cfg, q), edit=fn(name, patch): permit_edit(editing, name, patch), proceed=fn(_): proceed(planning))
 
-fn started(s: Screen, kb: term.Keyboard) -> task.Task[()]:
+fn started(s: Screen, kb: keyboard.Keyboard) -> task.Task[()]:
     return pump(s, kb)
 
-async fn pump(s: Screen, kb: term.Keyboard):
+async fn pump(s: Screen, kb: keyboard.Keyboard):
     while true:
-        match await kb.next():
-            Some(e) => s.key(e)
-            None => break
-    if not s.paused.get():
+        let events = await kb.next()
+        if events.is_empty():
+            break
+        for e in events:
+            match e:
+                keyboard.Event.Pressed(key) => s.key(key)
+                keyboard.Event.Wheel(rows) => s.wheel(rows)
+    if kb.open.get():
         s.lines.send(Input.Closed)
 
 fn history_file() -> str:
