@@ -779,6 +779,7 @@ fn eval_counts_what_the_agent_did():
     assert_eq((s.turns, s.prompt, s.cached, s.generated, s.searches, s.empty, s.reached), (2, 6, 2, 3, 1, 1, 2))
     assert_eq(s.touched, ["calc.py"])
     assert(eval.read_args(["--repeat", "0"]).is_err() and eval.read_args(["--only"]).is_err() and eval.read_args(["--x", "1"]).is_err())
+    assert_eq(eval.read_args([]).map(fn(a): a.retrieval), Ok(config.defaults().retrieval))
     assert_eq(eval.read_args(["--only", "py", "--sanity"]).map(fn(a): (a.only, a.flags)), Ok(("py", ["--sanity"])))
     assert(eval.task_in("prompt = \"x\"").is_err())
     assert(eval.summary(eval.Totals(runs=2, passed=1, not_found=1, searches=0, empty=0, reached=[3])).contains("passed 1/2 (50%)"))

@@ -35,7 +35,7 @@ EDITS = {
                   '    add("*.zstd", ARGS_ZSTD, &mut cmds);\n    add("*.tzst", ARGS_ZSTD, &mut cmds);\n')],
     # the message is printed in two places (16 and 20 spaces deep); both must change
     "rgx-omitted": [("crates/printer/src/standard.rs", "\n" + " " * n + 'self.write(b"[Omitted long context line]")',
-                     "\n" + " " * n + 'self.write(b"[Đã bỏ qua dòng ngữ cảnh quá dài]")') for n in (16, 20)],
+                     "\n" + " " * n + 'self.write("[Đã bỏ qua dòng ngữ cảnh quá dài]".as_bytes())') for n in (16, 20)],
     "rgx-pipfile": [("crates/ignore/src/default_types.rs", '(&["toml"], &["*.toml", "Cargo.lock"]),',
                      '(&["toml"], &["*.toml", "Cargo.lock", "Pipfile"]),')],
     "rgx-mmap": [("crates/core/flags/hiargs.rs", "if paths.paths.len() <= 10", "if paths.paths.len() <= 32")],

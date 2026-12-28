@@ -1392,14 +1392,14 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         }
         if self.sunk.original_matches().is_empty() {
             if self.is_context() {
-                self.write(b"[Đã bỏ qua dòng ngữ cảnh quá dài]")?;
+                self.write("[Đã bỏ qua dòng ngữ cảnh quá dài]".as_bytes())?;
             } else {
                 self.write(b"[Omitted long matching line]")?;
             }
         } else {
             if self.config().only_matching {
                 if self.is_context() {
-                    self.write(b"[Đã bỏ qua dòng ngữ cảnh quá dài]")?;
+                    self.write("[Đã bỏ qua dòng ngữ cảnh quá dài]".as_bytes())?;
                 } else {
                     self.write(b"[Omitted long matching line]")?;
                 }

@@ -60,7 +60,7 @@ fn usage() -> str:
   --only TEXT          only tasks whose name contains this
   --repeat N           runs per task, default 1
   --server URL         default: the server of your own agent config
-  --retrieval MODE     off (default), on or auto
+  --retrieval MODE     auto (default, like the agent), on or off
   --max-turns N        override max_turns
   --label TEXT         stored with the results
   --lessons FILE       copied to each run as .agent/lessons.md
@@ -69,7 +69,7 @@ fn usage() -> str:
   --sanity             only check the graders (no model needed)"""
 
 fn read_args(words: list[str]) -> Result[Args, str]:
-    var out = Args(tasks="eval/tasks", only="", server="", retrieval="off", label="", out="eval/results.jsonl", lessons="", max_turns=0, repeat=1, flags=[])
+    var out = Args(tasks="eval/tasks", only="", server="", retrieval=config.defaults().retrieval, label="", out="eval/results.jsonl", lessons="", max_turns=0, repeat=1, flags=[])
     var i = 0
     while i < words.len():
         let name = words[i]
@@ -322,7 +322,7 @@ async fn main():
             let shared = path.join(work, "cargo-target")
             if os.env("CARGO_TARGET_DIR") != Some(shared):
                 var how = process.launch()
-                how.env = {"CARGO_TARGET_DIR": shared, "CARGO_BUILD_JOBS": os.env("CARGO_BUILD_JOBS").unwrap_or("4")}
+                how.env = {"PYTHONDONTWRITEBYTECODE": "1", "CARGO_TARGET_DIR": shared, "CARGO_BUILD_JOBS": os.env("CARGO_BUILD_JOBS").unwrap_or("4")}
                 how.stdout = process.Wiring.Inherit
                 how.stderr = process.Wiring.Inherit
                 match process.start(os.exe_path(), os.args(), how):
