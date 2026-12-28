@@ -23,6 +23,7 @@ import shell
 import skills
 import stop
 import store
+import suggest
 import terminal
 import tools
 import ui
@@ -31,6 +32,7 @@ import std.fetch
 import std.fs
 import std.http
 import std.json
+import std.keys
 import std.path
 import std.process
 import std.task
@@ -87,7 +89,7 @@ async fn no_advice() -> Option[str]:
     return None
 
 fn recorder(seen: Rc[list[json.Value]], yes: bool) -> ui.Ui:
-    return ui.Ui(show=fn(e): seen.update(fn(v: inout list[json.Value]): v.push(e)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): reply_with(yes), advise=fn(_): no_advice())
+    return ui.Ui(show=fn(e): seen.update(fn(v: inout list[json.Value]): v.push(e)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): reply_with(yes), advise=fn(_): no_advice(), edit=fn(_, _): ui.always(), proceed=fn(_): ui.always())
 
 fn job_for(cfg: config.Config, root: str, question: str) -> agent.Job:
     match store.begin(cfg.db, root, question):
@@ -480,9 +482,6 @@ fn server_settings():
 fn choosing_models_and_commands():
     let names = ["gw/coding", "gw/coding-large", "Qwen-4B"]
     assert_eq((repl.pick(names, "2"), repl.pick(names, "gw/coding"), repl.pick(names, "qwen"), repl.pick(names, "coding"), repl.pick(names, "9")), ([1], [0], [2], [0, 1], []))
-    assert_eq(terminal.matching(["/serve", "/skills", "/review"], "/s"), ["/serve", "/skills"])
-    assert(terminal.matching(["/serve"], "/serve force").is_empty() and terminal.matching(["/serve"], "fix").is_empty())
-    assert_eq(terminal.completion(["/serve"], "/se"), "rve")
 
 @test
 fn terminal_text():
@@ -545,6 +544,8 @@ fn scripted(body: str) -> str:
     elif body.contains("ask for the same command"):
         for i in range(10):
             replies.push(call("run", [("command", ui.text("cargo check" if i % 2 == 0 else "make all"))]))
+    elif body.contains("plan it first"):
+        replies = [call("read_file", [("path", ui.text("word.txt"))]), change("plum", "early"), "1. change the word"]
     elif body.contains("go around"):
         replies = [call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", []), call("git_status", [])]
     return replies[turn] if turn < replies.len() else done_with("out of script")
@@ -591,6 +592,7 @@ async fn whole_tasks():
             fixing.plan = true
             fixing.verify = Some("grep good word.txt")
             let (again, there) = (recorder(seen, false), root)
+            let planning = fixing
             let fixed = await agent.ask(fixing, there, [], "fix the word", again, stop.fresh())
             assert_eq(fixed.outcome, agent.Outcome.Done("b"))
             assert_eq(kinds(seen), "start llm plan progress llm tool_call tool_result progress llm tool_call edited tool_result progress llm tool_call verify llm tool_call edited tool_result llm tool_call verify progress done")
@@ -599,6 +601,13 @@ async fn whole_tasks():
             match undone(cfg, root):
                 Err(e) => panic(e)
                 Ok(_) => assert_eq(fs.read_text(word), Ok("the secret word is plum\n"))
+
+            seen.set([])
+            let (planner, unwilling, place6) = (planning, planned_only(recorder(seen, false)), root)
+            let kept = await agent.ask(planner, place6, [], "plan it first", unwilling, stop.fresh())
+            assert_eq(kept.outcome, agent.Outcome.Done(agent.plan_kept()))
+            assert_eq(kinds(seen), "start llm tool_call tool_result llm llm plan done")
+            assert_eq(fs.read_text(word), Ok("the secret word is plum\n"))
 
             var limited = cfg
             limited.max_verify_attempts = 1
@@ -1069,3 +1078,112 @@ async fn trusted_commands_reach_no_shell():
     assert(shell.verify_asks(asks, "npm run -s typecheck") and not shell.verify_asks(asks, "cargo check --quiet"))
     asks.verify = Some("npm run -s typecheck")
     assert(not shell.verify_asks(asks, "npm run -s typecheck"))
+
+@test
+fn suggestions_while_typing():
+    let all = ["/help", "/model", "/mode-x"].map(fn(n): suggest.Pick(name=n, about=""))
+    let names = fn(found: list[suggest.Pick]): found.map(fn(p): p.name)
+    assert_eq(names(suggest.commands(all, "/mo")), ["/model", "/mode-x"])
+    assert_eq(names(suggest.commands(all, "/EL")), ["/help", "/model"])
+    assert(suggest.commands(all, "/model x").is_empty() and suggest.commands(all, "fix").is_empty())
+    assert_eq((suggest.mention_at("fix @ca".chars(), 7), suggest.mention_at("a@b".chars(), 3), suggest.mention_at("@x y".chars(), 4), suggest.mention_at("@".chars(), 0)), (Some(4), None, None, None))
+    assert_eq(names(suggest.files(["deep/dir/calc.py", "calc.py", "src/recalc.rs", "x.md"], "CA")), ["calc.py", "deep/dir/calc.py", "src/recalc.rs"])
+    assert_eq((suggest.window_start(5, 9, 6), suggest.window_start(6, 9, 6), suggest.wrapped_step(8, 9, true), suggest.wrapped_step(0, 9, false)), (0, 1, 0, 8))
+    assert_eq(suggest.flow("aaa bbb ccc", 8), ["aaa bbb ", "ccc"])
+    assert_eq(suggest.flow("\u{1b}[1mđđđ\u{1b}[0mđ", 3), ["\u{1b}[1mđđđ\u{1b}[0m", "đ"])
+    assert_eq(suggest.flow("", 5), [""])
+
+fn typed(s: terminal.Screen, text: str):
+    for c in text.chars():
+        s.key(keys.Event.Key(keys.Code.Char(c), false, false, false))
+
+fn press(s: terminal.Screen, code: keys.Code):
+    s.key(keys.Event.Key(code, false, false, false))
+
+@test
+async fn keys_in_the_console():
+    let root = fixture("test-console")
+    let (tx, rx) = thread.channel[terminal.Input]()
+    let s = terminal.screen(tx, false, true)
+    let base = root
+    s.root.set(base)
+    s.commands.set([suggest.Pick(name="/status", about="x"), suggest.Pick(name="/stop", about="y")])
+    let back_tab = keys.Event.Key(keys.Code.Tab, false, false, true)
+    let ctrl_c = keys.Event.Key(keys.Code.Char('c'), true, false, false)
+    for mode in ["plan", "manual", "edits"]:
+        s.key(back_tab)
+        assert_eq(s.mode.get(), mode)
+    s.set_mode("auto")
+    s.key(back_tab)
+    s.key(back_tab)
+    typed(s, "/st")
+    press(s, keys.Code.Down)
+    press(s, keys.Code.Enter)
+    assert_eq(await rx.recv(), terminal.Input.Line("/stop"))
+    typed(s, "see @a.r")
+    press(s, keys.Code.Tab)
+    assert_eq(s.ed.get().text(), "see @src/a.rs ")
+    press(s, keys.Code.Esc)
+    assert_eq(s.ed.get().text(), "see @src/a.rs ")
+    press(s, keys.Code.Esc)
+    assert_eq(s.ed.get().text(), "")
+    typed(s, "see @src/a.rs")
+    assert(s.picks.get().is_empty())
+    s.key(ctrl_c)
+    typed(s, "@.env")
+    assert(s.picks.get().is_empty())
+    s.key(ctrl_c)
+    typed(s, "!ls")
+    assert(s.shell.get())
+    press(s, keys.Code.Enter)
+    assert_eq((await rx.recv(), s.shell.get()), (terminal.Input.Line("!ls"), false))
+    s.begin(stop.fresh())
+    typed(s, "later")
+    press(s, keys.Code.Enter)
+    assert_eq((await rx.recv(), s.queue.get()), (terminal.Input.Line("later"), ["later"]))
+    s.dequeue("later")
+    assert(s.queue.get().is_empty())
+    s.key(ctrl_c)
+    assert(s.halt.get().map(fn(h): h.is_hit()).unwrap_or(false))
+    s.end()
+    s.notice.set("")
+    s.key(ctrl_c)
+    s.key(ctrl_c)
+    assert_eq(await rx.recv(), terminal.Input.Closed)
+
+@test
+async fn edits_and_plans_wait_for_approval():
+    let root = fixture("test-approval")
+    var cfg = test_config("", "build/test-approval/agent.db", 1)
+    var job = job_for(cfg, root, "t")
+    let seen: Rc[list[json.Value]] = rc([])
+    let file = path.join(root, "src/a.rs")
+    let before = fs.read_text(file).unwrap_or("")
+    let first = before.lines()[0]
+    job.screen = reviewer(seen, "")
+    let refused = await job.act(tools.Call.Edit("src/a.rs", first, "changed"))
+    assert(not refused.ok and refused.text.contains("rejected") and kinds(seen) == "denied")
+    assert_eq(fs.read_text(file).unwrap_or(""), before)
+    let in_script = await job.act(tools.Call.Code("edit.create(\"new.txt\", \"x\")"))
+    assert(not in_script.ok and not fs.exists(path.join(root, "new.txt")))
+    job.screen = reviewer(seen, file)
+    let stale = await job.act(tools.Call.Edit("src/a.rs", first, "changed"))
+    assert(not stale.ok and fs.read_text(file).unwrap_or("") == first + "\nsomeone else\n", stale.text)
+    job.log.db.close()
+    assert_eq(reader.mentioned(cfg, root, "see @src/a.rs, @.env @../x @nope and a@b").map(fn(f): f.0), ["src/a.rs"])
+    let (tx, rx) = thread.channel[terminal.Input]()
+    let s = terminal.screen(tx, false, false)
+    assert(await s.permit_edit("a", "") and await s.proceed())
+
+fn planned_only(base: ui.Ui) -> ui.Ui:
+    return ui.Ui(show=base.show, busy=base.busy, answer=base.answer, approve=base.approve, advise=base.advise, edit=base.edit, proceed=fn(_): reply_with(false))
+
+fn reviewer(seen: Rc[list[json.Value]], moving: str) -> ui.Ui:
+    let base = recorder(seen, false)
+    return ui.Ui(show=base.show, busy=base.busy, answer=base.answer, approve=base.approve, advise=base.advise, edit=fn(_, _): moved_under(moving), proceed=base.proceed)
+
+async fn moved_under(file: str) -> bool:
+    if file == "":
+        return false
+    let first = fs.read_text(file).unwrap_or("").lines()[0]
+    return fs.write_text(file, first + "\nsomeone else\n").is_ok()

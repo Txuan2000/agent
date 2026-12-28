@@ -8,6 +8,11 @@ struct Ui:
     answer: fn(str)
     approve: fn(str) -> task.Task[bool]
     advise: fn(outbound.Question) -> task.Task[Option[str]]
+    edit: fn(str, str) -> task.Task[bool]
+    proceed: fn(str) -> task.Task[bool]
+
+async fn always() -> bool:
+    return true
 
 fn event(kind: str, fields: list[(str, json.Value)]) -> json.Value:
     var all = [("kind", json.Value.Str(kind))]

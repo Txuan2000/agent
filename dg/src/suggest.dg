@@ -1,0 +1,90 @@
+import tools
+import std.path
+import std.width
+
+struct Pick:
+    name: str
+    about: str
+
+fn commands(all: list[Pick], typed: str) -> list[Pick]:
+    if not typed.starts_with("/") or typed.contains(" ") or typed.contains("\n"):
+        return []
+    let wanted = typed.slice(1, typed.len()).to_lower()
+    var out = all.filter(fn(p): p.name.to_lower().starts_with("/" + wanted))
+    out.extend(all.filter(fn(p): p.name.to_lower().contains(wanted) and not p.name.to_lower().starts_with("/" + wanted)))
+    return out
+
+fn mention_at(line: list[char], cursor: int) -> Option[int]:
+    if cursor < 0 or cursor > line.len():
+        return None
+    var i = cursor
+    while i > 0 and line[i - 1] != ' ' and line[i - 1] != '\n':
+        i -= 1
+    return Some(i) if i < cursor and line[i] == '@' else None
+
+fn rank(file: str, wanted: str) -> int:
+    let lower = file.to_lower()
+    if path.file_name(lower).starts_with(wanted):
+        return 0
+    if lower.starts_with(wanted):
+        return 1
+    return 2 if lower.contains(wanted) else 3
+
+fn files(all: list[str], wanted: str) -> list[Pick]:
+    let query = tools.slashes(wanted).to_lower()
+    var near = all
+    near.sort_by(fn(a, b): a.len() - b.len())
+    var out: list[Pick] = []
+    for wave in range(3):
+        for f in near:
+            if out.len() < 50 and rank(f, query) == wave:
+                out.push(Pick(name=f, about=""))
+    return out
+
+fn window_start(at: int, total: int, shown: int) -> int:
+    requires at >= 0 and at < total and shown >= 1 and total <= 1000000 and shown <= 1000000
+    ensures result >= 0 and result <= at and at < result + shown
+    return at - shown + 1 if at >= shown else 0
+
+fn wrapped_step(at: int, total: int, down: bool) -> int:
+    requires at >= 0 and at < total and total <= 1000000
+    ensures result >= 0 and result < total
+    if down:
+        return at + 1 if at + 1 < total else 0
+    return at - 1 if at > 0 else total - 1
+
+fn flow(s: str, cells: int) -> list[str]:
+    var out: list[str] = []
+    var row = ""
+    var used = 0
+    var cut = 0
+    var cut_used = 0
+    var escaped = false
+    for c in s.chars():
+        if escaped:
+            row += f"{c}"
+            escaped = not (c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z')
+            continue
+        if c.to_int() == 27:
+            escaped = true
+            row += f"{c}"
+            continue
+        let w = width.of(c)
+        if used + w > cells:
+            if cut_used * 3 > cells and c != ' ':
+                out.push(row.slice(0, cut))
+                row = row.slice(cut, row.len())
+                used -= cut_used
+            else:
+                out.push(row)
+                row = ""
+                used = 0
+            cut = 0
+            cut_used = 0
+        row += f"{c}"
+        used += w
+        if c == ' ':
+            cut = row.len()
+            cut_used = used
+    out.push(row)
+    return out

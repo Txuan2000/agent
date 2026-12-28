@@ -228,4 +228,4 @@ async fn json_advise(reason: str, text: str, redactions: int, masked: int) -> Op
     return Some(advice) if advice != "" else None
 
 fn json_front(yes: bool) -> ui.Ui:
-    return ui.Ui(show=fn(e): emit(e), busy=fn(_): (), answer=fn(_): (), approve=fn(command): json_approve(yes, command), advise=fn(q): json_advise(q.reason, q.text, q.redactions, q.masked.len()))
+    return ui.Ui(show=fn(e): emit(e), busy=fn(_): (), answer=fn(_): (), approve=fn(command): json_approve(yes, command), advise=fn(q): json_advise(q.reason, q.text, q.redactions, q.masked.len()), edit=fn(_, _): ui.always(), proceed=fn(_): ui.always())

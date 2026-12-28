@@ -140,3 +140,22 @@ fn prepare(cfg: config.Config, root: str, parts: list[str]) -> Result[str, str]:
     if files == 0 and program != "ls":
         return Err("read command needs a file path (stdin is unavailable)")
     return Ok(out.join(" "))
+
+fn read_whole(cfg: config.Config, root: str, name: str) -> Result[str, str]:
+    return tools.show_file(tools.resolve_read(cfg, root, name)?, name, 1, tools.window())
+
+fn mentioned(cfg: config.Config, root: str, question: str) -> list[(str, str)]:
+    var out: list[(str, str)] = []
+    for word in question.split_whitespace():
+        if not word.starts_with("@") or out.len() >= 5:
+            continue
+        let whole = word.slice(1, word.len())
+        for name in [whole, whole.slice(0, whole.len() - 1) if whole.ends_with(".") or whole.ends_with(",") or whole.ends_with(":") or whole.ends_with("?") else ""]:
+            if name == "" or out.any(fn(f): f.0 == name):
+                continue
+            match read_whole(cfg, root, name):
+                Ok(content) =>
+                    out.push((name, content))
+                    break
+                Err(_) => pass
+    return out

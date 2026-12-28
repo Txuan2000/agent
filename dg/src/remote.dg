@@ -399,19 +399,36 @@ fn small(e: json.Value) -> json.Value:
         other => return other
 
 async fn permit(r: Remote, s: terminal.Screen, from_phone: bool, command: str) -> bool:
-    if s.accept_all.get() or s.accepted.get().contains(command):
+    if s.mode.get() == "auto" or s.accepted.get().contains(command):
         return true
+    return (await on_phone(r, s, from_phone, command)).unwrap_or(false) if r.count() > 0 or from_phone else await s.permit(command)
+
+async fn permit_edit(r: Remote, s: terminal.Screen, from_phone: bool, name: str, patch: str) -> bool:
+    if ["edits", "auto"].contains(s.mode.get()):
+        return true
+    return (await on_phone(r, s, from_phone, f"edit {name}\n{patch}")).unwrap_or(false) if r.count() > 0 or from_phone else await s.permit_edit(name, patch)
+
+async fn proceed(r: Remote, s: terminal.Screen, from_phone: bool, plan: str) -> bool:
+    if s.mode.get() != "plan":
+        return true
+    if r.count() == 0 and not from_phone:
+        return await s.proceed()
+    let screen = s
+    let ok = (await on_phone(r, screen, from_phone, f"carry out this plan\n{plan}")).unwrap_or(false)
+    if ok:
+        s.set_mode("edits")
+    return ok
+
+async fn on_phone(r: Remote, s: terminal.Screen, from_phone: bool, command: str) -> Option[bool]:
     if r.count() > 0:
         let halt = s.halt.get().unwrap_or(stop.fresh())
         let asked = r
         halt.on_fire(fn(): asked.abandon())
         let ok = (await r.ask("run", [("command", ui.text(command))])).unwrap_or(false)
         halt.done()
-        s.note(f"phone {"allowed" if ok else "denied"} `{command}`")
-        return ok
-    if from_phone:
-        return false
-    return await s.permit(command)
+        s.note(f"phone {"allowed" if ok else "denied"} `{command.split("\n")[0]}`")
+        return Some(ok)
+    return None
 
 async fn advise(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: bool, q: outbound.Question) -> Option[str]:
     if r.count() > 0:
@@ -428,8 +445,8 @@ async fn advise(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: b
     return await s.advise(cfg, q)
 
 fn front(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: bool) -> ui.Ui:
-    let (a, b, c, d) = (r, r, r, r)
-    let (one, two) = (s, s)
+    let (a, b, c, d, f, g) = (r, r, r, r, r, r)
+    let (one, two, three, four) = (s, s, s, s)
     let (settings, other) = (cfg, cfg)
     let base = terminal.front(s, cfg)
     let show = base.show
@@ -442,7 +459,7 @@ fn front(r: Remote, s: terminal.Screen, cfg: config.Config, from_phone: bool) ->
         busy(what)
         if last.replace(what) != what:
             b.publish_transient(message("busy", [("what", ui.text(what) if what != "" else json.Value.Null)]))
-    , answer=base.answer, approve=fn(command): permit(c, one, from_phone, command), advise=fn(q): advise(d, two, settings, from_phone, q))
+    , answer=base.answer, approve=fn(command): permit(c, one, from_phone, command), advise=fn(q): advise(d, two, settings, from_phone, q), edit=fn(name, patch): permit_edit(f, three, from_phone, name, patch), proceed=fn(plan): proceed(g, four, from_phone, plan))
 
 fn qr_file() -> str:
     return path.join(config.user_dir(), "rc-qr.html")

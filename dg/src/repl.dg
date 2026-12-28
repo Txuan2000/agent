@@ -13,6 +13,7 @@ import server
 import shell
 import skills
 import stop
+import suggest
 import store
 import terminal
 import tools
@@ -25,30 +26,43 @@ import std.task
 import std.term
 import std.thread
 
+struct Command:
+    name: str
+    args: str
+    about: str
+
+fn builtin() -> list[Command]:
+    return [
+        ("/help", "", "show this help"),
+        ("/model", "[n|name]", "list the models, or switch for this session"),
+        ("/plan", "on|off|auto", "planning turn before acting (on: plan mode, as with shift+tab)"),
+        ("/accept-all", "[on|off]", "run every command without asking (this session)"),
+        ("/undo", "", "restore the files changed by the last task"),
+        ("/clear", "", "start a new conversation"),
+        ("/status", "", "server, model, context use, settings"),
+        ("/config", "[user]", "edit the repo config (or the per-user one) in $EDITOR, then reload it"),
+        ("/bash", "<command>", "run a bash command now (normal approval applies)"),
+        ("/ask", "<question>", "ask the cloud advisor (needs cloud = true; you approve exactly what is sent)"),
+        ("/review", "", "ask the cloud advisor whether the last task's change does what it asked"),
+        ("/lessons", "", "list the saved lessons (.agent/lessons.md)"),
+        ("/skills", "", "list skills (.claude/skills, .claude/commands, here or in your home folder)"),
+        ("/rc", "[relay-url|stop]", "control this session from a phone: opens a page with a QR code"),
+        ("/read-all", "", "read-only access to any path on this drive for this session (secrets stay blocked)"),
+        ("/serve", "[force]", "start llama-server with the [serve] settings (stops when you exit)"),
+        ("/stop", "", "stop the server started by this session"),
+        ("/exit", "", "quit (ctrl+c twice or ctrl+d also works)"),
+    ].map(fn(c): Command(name=c.0, args=c.1, about=c.2))
+
 fn help() -> str:
-    return """  /serve [force]         start llama-server with the [serve] settings (stops when you exit)
-  /stop                  stop the server started by this session
-  /model [n|name]        list the models, or switch for this session
-  /status                server, model, context use, settings
-  /config [user]         edit the repo config (or the per-user one) in $EDITOR, then reload it
-  /undo                  restore the files changed by the last task
-  /plan on|off|auto      planning turn before acting
-  /accept-all [on|off]   run every command without asking (this session)
-  /read-all              read-only access to any path on this drive for this session (secrets stay blocked)
-  /bash <command>        run a bash command now (normal approval applies)
-  /ask <question>        ask the cloud advisor (needs cloud = true; you approve exactly what is sent)
-  /review                ask the cloud advisor whether the last task's change does what it asked
-  /lessons               list the saved lessons (.agent/lessons.md)
-  /rc [relay-url|stop]   control this session from a phone: opens a page with a QR code
-  /skills                list skills (.claude/skills, .claude/commands, here or in your home folder)
-  /clear                 start a new conversation
-  /exit                  quit (Ctrl+D also works)
-
+    var out = ""
+    for c in builtin():
+        let shown = f"{c.name} {c.args}"
+        out += f"  {shown}{" ".repeat(24 - shown.len() if shown.len() < 23 else 1)}{c.about}\n"
+    return out + """
   Esc or Ctrl+C cancels the running task. Prompts typed while a task runs are queued.
-  Shift+Enter, Ctrl+J or a trailing \\ adds a line. Tab completes commands, ↑↓ history, Ctrl+R search."""
-
-fn builtin() -> list[str]:
-    return ["/accept-all", "/ask", "/bash", "/clear", "/config", "/exit", "/help", "/lessons", "/model", "/plan", "/quit", "/rc", "/read-all", "/review", "/serve", "/skills", "/status", "/stop", "/undo"]
+  !command runs a bash command at once. @path adds a file to the request.
+  Shift+Tab cycles the modes: manual (asks before edits and commands), accept edits (asks before commands), plan.
+  Shift+Enter, Ctrl+J or a trailing \\ adds a line. ↑↓ history, Ctrl+R search, Ctrl+O full transcript."""
 
 struct Repl:
     root: str
@@ -105,9 +119,7 @@ impl Repl:
         let cfg = self.cfg.get()
         let used = self.s.used.get()
         let context = f"{used / 1000}.{used % 1000 / 100}k tokens" if used > 0 else "new conversation"
-        let plan = " · plan on" if cfg.plan else ""
-        let accept = " · accept-all on" if self.s.accept_all.get() else ""
-        self.s.status.set(f"{commands.model_name(cfg)} · {context}{plan}{accept}")
+        self.s.status.set(f"{commands.model_name(cfg)} · {context}")
 
     fn serve(self, force: bool) -> task.Task[()]:
         return serve(self, force)
@@ -144,6 +156,9 @@ impl Repl:
     fn command(self, line: str) -> task.Task[bool]:
         return command(self, line)
 
+    fn shell(self, line: str) -> task.Task[()]:
+        return bash(self, line, true)
+
     fn consult(self, label: str, q: outbound.Question) -> task.Task[Option[str]]:
         return consult(self, label, q)
 
@@ -170,7 +185,7 @@ impl Repl:
                 var cfg = loaded
                 cfg.read_all = cfg.read_all or old.read_all
                 if cfg.accept_all != old.accept_all:
-                    self.s.accept_all.set(cfg.accept_all)
+                    self.s.set_mode("auto" if cfg.accept_all else "edits")
                 self.cfg.set(cfg)
                 self.s.note("config reloaded (use /clear to rebuild the prompt)")
 
@@ -257,7 +272,7 @@ async fn status(r: Repl):
     r.s.out(f"  server   {cfg.server} {r.s.green("running") if up else r.s.red("stopped")}{owner}")
     r.s.out(f"  model    {commands.model_name(cfg)}")
     r.s.out(f"  context  {r.s.used.get()} / {limit} tokens (compacts at {compact}) · {r.msgs.get().len()} messages")
-    r.s.out(f"  plan     {cfg.plan} · auto plan {cfg.auto_plan} · repo map {cfg.repo_map} · accept-all {r.s.accept_all.get()}")
+    r.s.out(f"  mode     {r.s.mode.get()} · auto plan {cfg.auto_plan} · repo map {cfg.repo_map}")
     let verify = shell.verify_command(cfg, r.root)
     r.s.out(f"  rc       {r.remote.get().map(fn(phone): phone.status.get()).unwrap_or("off (/rc to control this session from a phone)")}")
     r.s.out(f"  verify   {verify if verify != "" else "(none)"}")
@@ -357,19 +372,22 @@ async fn cancellable(r: Repl, command: str, script: str) -> Result[shell.Ran, st
     r.s.end()
     return got
 
-async fn bash(r: Repl, line: str):
+async fn bash(r: Repl, line: str, typed_in_shell: bool):
     if line == "":
-        r.s.note("usage: /bash <command>")
+        r.s.note("usage: /bash <command>, or !<command>")
         return
     let trusted = shell.trusted_script(r.root, line, r.cfg.get().allow)
-    if trusted.is_none() and not await r.s.permit(line):
+    if trusted.is_none() and not typed_in_shell and not await r.s.permit(line):
         r.s.note("command denied")
         return
     match await r.during(line, trusted.unwrap_or(line)):
         Err(e) => r.s.failure(e)
         Ok(ran) =>
             let output = tools.clip(ran.text, 4000)
-            r.s.draw(r.s.block(output, 40, "0" if ran.ok else "31"))
+            let code = "0" if ran.ok else "31"
+            let shown = output.strip_prefix("exit code 0\n").unwrap_or(output)
+            let text = shown if shown.trim() != "" else "(no output)"
+            r.s.draw_full(r.s.block(text, 40, code), r.s.whole(text, code))
             r.keep(f"Direct bash command: {line}\nOutput:\n{tools.clip(output, 1600)}")
 
 async fn configure(r: Repl, user: bool):
@@ -416,13 +434,15 @@ async fn command(r: Repl, line: str) -> bool:
             r.s.used.set(0)
             r.s.note("new conversation")
         "/accept-all" =>
-            r.s.accept_all.set(toggle(arg, r.s.accept_all.get()))
-            r.s.note("accept-all on: commands run without asking" if r.s.accept_all.get() else "accept-all off: commands need your approval")
+            r.s.set_mode("auto" if toggle(arg, r.s.mode.get() == "auto") else "edits")
+            r.s.note("accept-all on: commands run without asking" if r.s.mode.get() == "auto" else "accept-all off: commands need your approval")
         "/plan" =>
             var cfg = r.cfg.get()
-            cfg.plan = toggle(arg, cfg.plan and arg != "auto")
+            let planning = toggle(arg, r.s.mode.get() == "plan" and arg != "auto")
+            cfg.plan = cfg.plan and planning
             cfg.auto_plan = arg == "auto" if ["off", "auto"].contains(arg) else cfg.auto_plan
-            r.s.note("plan " + ("on" if cfg.plan else "auto" if cfg.auto_plan else "off"))
+            r.s.set_mode("plan" if planning else "edits" if r.s.mode.get() == "plan" else r.s.mode.get())
+            r.s.note("plan " + ("on" if planning else "auto" if cfg.auto_plan else "off"))
             r.cfg.set(cfg)
         "/read-all" =>
             var cfg = r.cfg.get()
@@ -433,7 +453,7 @@ async fn command(r: Repl, line: str) -> bool:
         "/rc" => await control(console, rest)
         "/config" => await configure(console, arg == "user")
         "/ask" => await ask(console, rest)
-        "/bash" => await bash(console, rest)
+        "/bash" => await bash(console, rest, false)
         "/review" => await review_last(console)
         "/undo" => await undo(console)
         "/lessons" =>
@@ -460,7 +480,8 @@ async fn command(r: Repl, line: str) -> bool:
     return true
 
 async fn run_task(r: Repl, text: str, from_phone: bool):
-    let cfg = r.cfg.get()
+    var cfg = r.cfg.get()
+    cfg.plan = cfg.plan or r.s.mode.get() == "plan"
     let probe = cfg
     if not cfg.openai and not await model.health(probe):
         r.s.failure("the model server is not reachable; start it with /serve")
@@ -473,6 +494,7 @@ async fn run_task(r: Repl, text: str, from_phone: bool):
     let finished = await agent.ask(cfg, r.root, r.msgs.get(), question, front, halt)
     r.msgs.set(finished.msgs)
     r.s.end()
+    r.s.worked()
     let outcome = match_outcome(finished.outcome)
     match r.remote.get():
         Some(phone) => phone.publish(remote.message("idle", [("outcome", ui.text(outcome))]))
@@ -514,19 +536,23 @@ async fn control(r: Repl, arg: str):
 fn banner(r: Repl, up: bool):
     let cfg = r.cfg.get()
     let verify = shell.verify_command(cfg, r.root)
-    r.s.out(r.s.accent("✻ ") + r.s.bold("Local Agent"))
-    r.s.out(f"  {commands.model_name(cfg)} · {cfg.server} · {r.s.green("● running") if up else r.s.red("● stopped")}")
-    r.s.note(f"{r.root}")
+    let wide = terminal.columns() - 12
+    let state = r.s.green("●") + r.s.dim(" running") if up else r.s.red("●") + r.s.dim(" stopped")
+    r.s.out("")
+    r.s.out(r.s.accent(" ▗▟██▙▖ ") + "  " + r.s.bold("Local Agent") + r.s.dim(" v0.1.0"))
+    r.s.out(r.s.accent(" ▐▙██▟▌ ") + "  " + r.s.dim(terminal.fit(commands.model_name(cfg), wide - 12) + " · ") + state)
+    r.s.out(r.s.accent("  ▀▘▝▀  ") + "  " + r.s.dim(terminal.fit(r.root, wide)))
+    r.s.out("")
     r.s.note(f"verify: {verify if verify != "" else "(none)"}")
-    if r.s.accept_all.get():
-        r.s.out("  " + r.s.yellow("accept-all on: commands run without asking (/accept-all off)"))
-    r.s.note("/help for commands · Esc cancels a task · /exit to quit")
 
 async fn run(cfg: config.Config, root: str):
     let (tx, rx) = thread.channel[terminal.Input]()
     let tty = term.has_keyboard() and term.has_screen()
     let s = terminal.screen(tx, tty, tty)
-    s.accept_all.set(cfg.accept_all)
+    let base = root
+    s.root.set(base)
+    if cfg.accept_all:
+        s.set_mode("auto")
     let (screen, settings) = (s, cfg)
     let r = Repl(root=root, s=screen, cfg=rc(settings), msgs=rc([]), carry=rc(""), server=rc(None), remote=rc(None))
     let probe = cfg
@@ -544,16 +570,19 @@ async fn run(cfg: config.Config, root: str):
             await r.serve(false)
     while true:
         r.refresh()
-        var names = builtin()
-        names.extend(skills.discover(r.root).map(fn(k): "/" + k.name))
-        terminal.set_commands(s, names)
+        var known = builtin().map(fn(c): suggest.Pick(name=c.name, about=c.about))
+        known.extend(skills.discover(r.root).map(fn(k): suggest.Pick(name="/" + k.name, about=k.description)))
+        s.commands.set(known)
         s.draw("" if tty else "> ")
         if not tty:
             let reader = s.read()
         match await rx.recv():
             terminal.Input.Line(line) =>
                 let text = line.trim()
-                if text.starts_with("/"):
+                s.dequeue(line)
+                if text.starts_with("!"):
+                    await r.shell(text.slice(1, text.len()).trim())
+                elif text.starts_with("/"):
                     if not await r.command(text):
                         break
                 elif text != "":

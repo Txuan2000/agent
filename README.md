@@ -1,6 +1,6 @@
 # Local coding agent
 
-Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.3.
+Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.4.
 
 ## Install
 
@@ -27,13 +27,22 @@ dg verify src/main.dg                                    # proves the functions 
 agent                      # in a project folder
 ```
 
-Like Claude Code: type a task, follow up in the same conversation (prompt cache is reused), and use
-`/serve` `/stop` `/status` `/config [user]` `/undo` `/plan on|off|auto` `/clear` `/help` `/exit`. If the model server is
-not running you are asked to start it; a server started here stops when you exit. Ctrl+C cancels the
-running task only. End a line with `\` to continue on the next line. ↑/↓ recall earlier prompts (saved in
-`%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; Git Bash's own window (mintty) only gets a
-plain mode, so use Windows Terminal. A spinner shows while the model thinks or a
-command runs. Long conversations are summarised automatically at `compact_at` tokens.
+It looks and works like Claude Code: type a task, follow up in the same conversation (the prompt cache is reused).
+
+- `/` opens the list of commands, `@` the list of files (`@path` adds the file to the request), `!command` runs a bash
+  command at once, `?` shows the shortcuts. ↑↓ choose, Tab or Enter accepts, Esc closes.
+- **Shift+Tab cycles the modes**: *manual* asks before every edit and command, *accept edits* (the default) asks only
+  before commands, *plan* reads files, shows a plan and waits for your answer before it changes anything.
+  `/accept-all` runs everything without asking and adds that mode to the cycle.
+- Ctrl+O opens the full transcript, with the results that are shortened on the screen.
+- Esc or Ctrl+C cancels the running task. Prompts typed while a task runs wait in a queue. Esc twice clears the input,
+  Ctrl+C twice exits.
+- Shift+Enter, or `\` at the end of a line, adds a line. ↑/↓ recall earlier prompts (saved in
+  `%LOCALAPPDATA%\agent\prompts.jsonl`), Ctrl+R searches them.
+
+If the model server is not running you are asked to start it; a server started here stops when you exit. Git Bash's own
+window (mintty) only gets a plain mode, so use Windows Terminal. Long conversations are summarised automatically at
+`compact_at` tokens.
 
 ## Asking a cloud advisor (optional, off by default)
 
