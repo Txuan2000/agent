@@ -3,6 +3,7 @@ import config
 import context
 import edit
 import git
+import hooks
 import lessons
 import model
 import outbound
@@ -18,7 +19,9 @@ import store
 import tools
 import ui
 import std.diff
+import std.fs
 import std.json
+import std.path
 import std.task
 
 enum Outcome:
@@ -108,6 +111,15 @@ impl Job:
 
     fn act(self, call: tools.Call) -> task.Task[Output]:
         return act(self, call)
+
+    fn perform(self, call: tools.Call) -> task.Task[Output]:
+        return perform(self, call)
+
+    fn may_stop(self, summary: str, held: bool) -> task.Task[bool]:
+        return may_stop(self, summary, held)
+
+    fn hook(self, event: str, tool: str, fields: list[(str, json.Value)]) -> task.Task[hooks.Verdict]:
+        return run_hooks(self, event, tool, fields)
 
     fn command(self, line: str, script: str) -> task.Task[Output]:
         return run_command(self, line, script)
@@ -216,8 +228,8 @@ async fn run_step(job: Job, s: script.Step) -> Output:
         Ok(tools.Call.Edit(file, old, new)) =>
             if old == "" and s.name != "edit.create":
                 return wrong(f"{s.name} needs text that is in the file")
-            return await job.save(file, old, new)
-        Ok(call) => return output_of(look(job, call))
+            return await job.act(tools.Call.Edit(file, old, new))
+        Ok(call) => return await job.act(call)
 
 async fn run_script(job: Job, source: str) -> Output:
     match script.parse(source):
@@ -259,10 +271,83 @@ fn plan_read(job: Job, command: str) -> Result[(str, Output), str]:
         return Ok(("", fine(reader.look(job.cfg, job.root, parts.slice(1, parts.len()))?)))
     return Ok((reader.prepare(job.cfg, job.root, parts)?, fine("")))
 
+async fn run_hooks(job: Job, event: str, tool: str, fields: list[(str, json.Value)]) -> hooks.Verdict:
+    var all = hooks.quiet()
+    let chosen = job.cfg.hooks.filter(fn(h): hooks.applies(h, event, tool))
+    if chosen.is_empty():
+        return all
+    var input = [("session_id", ui.text(f"{job.log.session}")), ("cwd", ui.text(tools.slashes(job.root))), ("hook_event_name", ui.text(event))]
+    if tool != "":
+        input.push(("tool_name", ui.text(tool)))
+    input.extend(fields)
+    let sent = json.to_str(json.obj(input)) + "\n"
+    for h in chosen:
+        job.busy(f"Running the {event} hook")
+        let ran = await shell.capture(job.cfg, job.root, shell.Launch(command=h.command, input=sent, env={"CLAUDE_PROJECT_DIR": tools.slashes(job.root)}, limit_ms=hooks.timeout_ms(h.seconds)), job.halt)
+        job.busy("")
+        if job.halt.is_hit():
+            return hooks.refusal("cancelled")
+        var got = hooks.quiet()
+        match ran:
+            Ok(r) => got = hooks.verdict(event, r.code, r.out, r.err)
+            Err(e) => got.problem = e
+        if got.problem != "" or (got.blocked and ["PostToolUse", "Stop"].contains(event)):
+            job.emit("hook", [("event", ui.text(event)), ("command", ui.text(h.command)), ("blocked", ui.flag(got.blocked)), ("text", ui.text(tools.clip(got.reason if got.blocked else got.problem, 2000)))])
+        if got.context != "":
+            all.context += ("\n" if all.context != "" else "") + tools.clip(got.context, tools.max_output())
+        if got.blocked:
+            all.blocked = true
+            all.reason = tools.clip(got.reason, tools.max_output())
+            return all
+    return all
+
+fn full_path(job: Job, wanted: str) -> json.Value:
+    return ui.text(tools.slashes(tools.resolve_read(job.cfg, job.root, wanted).unwrap_or(path.join(job.root, wanted))))
+
+fn hook_input(job: Job, call: tools.Call) -> (str, json.Value):
+    match call:
+        tools.Call.Edit(file, "", new) => return ("Write", json.obj([("file_path", full_path(job, file)), ("content", ui.text(new))]))
+        tools.Call.Edit(file, old, new) => return ("Edit", json.obj([("file_path", full_path(job, file)), ("old_string", ui.text(old)), ("new_string", ui.text(new))]))
+        tools.Call.ReadFile(file, start, end) => return ("Read", json.obj([("file_path", full_path(job, file)), ("offset", ui.number(start)), ("limit", ui.number(end - start + 1))]))
+        tools.Call.Search(pattern, glob, _) => return ("Grep", json.obj([("pattern", ui.text(pattern)), ("glob", ui.text(glob)), ("path", ui.text(tools.slashes(job.root)))]))
+        tools.Call.Run(line) | tools.Call.Read(line) => return ("Bash", json.obj([("command", ui.text(line))]))
+        tools.Call.GitStatus => return ("Bash", json.obj([("command", ui.text("git status"))]))
+        tools.Call.GitDiff(file) => return ("Bash", json.obj([("command", ui.text(f"git diff {file}".trim()))]))
+        tools.Call.Code(_) | tools.Call.Done(_) => return ("", json.Value.Null)
+
+fn text_on_disk(job: Job, call: tools.Call) -> str:
+    match call:
+        tools.Call.Edit(file, _, _) => return tools.resolve(job.root, file).map(fn(f): fs.read_text(f).unwrap_or("")).unwrap_or("")
+        _ => return ""
+
 async fn act(job: Job, call: tools.Call) -> Output:
     match call:
-        tools.Call.Edit(file, old, new) => return await job.save(file, old, new)
         tools.Call.Code(source) => return await job.run_script(source)
+        _ => pass
+    if job.cfg.hooks.is_empty():
+        return await job.perform(call)
+    let (tool, input) = hook_input(job, call)
+    let before = await job.hook("PreToolUse", tool, [("tool_input", input)])
+    if before.blocked:
+        return wrong(f"Blocked by a hook: {before.reason}")
+    var out = await job.perform(call)
+    if before.context != "":
+        out.text += f"\nFrom a hook: {before.context}"
+    if not out.ok:
+        return out
+    let written = text_on_disk(job, call)
+    let after = await job.hook("PostToolUse", tool, [("tool_input", input), ("tool_response", json.obj([("output", ui.text(out.text))]))])
+    if text_on_disk(job, call) != written:
+        out.text += "\nA hook changed this file after the edit; read it again before the next edit."
+    if after.context != "":
+        out.text += f"\nFrom a hook: {after.context}"
+    if after.blocked:
+        out.text += f"\nA hook reports a problem: {after.reason}"
+    return out
+
+async fn perform(job: Job, call: tools.Call) -> Output:
+    match call:
+        tools.Call.Edit(file, old, new) => return await job.save(file, old, new)
         tools.Call.Read(line) =>
             match plan_read(job, line):
                 Err(e) => return wrong(e)
@@ -357,9 +442,14 @@ fn only_reads(call: tools.Call) -> bool:
         _ => return true
 
 async fn prepare(job: Job, question: str) -> Result[bool, str]:
+    let checked = await job.hook("UserPromptSubmit", "", [("prompt", ui.text(question))])
+    if checked.blocked:
+        return Err(f"blocked by a hook: {checked.reason}")
     if job.msgs.get().is_empty():
         job.say("system", prompt.system(job.cfg, job.root))
     job.say("user", question)
+    if checked.context != "":
+        job.say("user", f"From a hook:\n{checked.context}")
     let attached = reader.mentioned(job.cfg, job.root, question)
     for (name, content) in attached:
         job.say("user", f"Content of {name}:\n{content}")
@@ -430,6 +520,14 @@ fn inspects(call: tools.Call) -> bool:
 fn raw_call(reply: str) -> json.Value:
     return json.parse(reply).unwrap_or(json.Value.Null)
 
+async fn may_stop(job: Job, summary: str, held: bool) -> bool:
+    let asked = await job.hook("Stop", "", [("stop_hook_active", ui.flag(held)), ("last_assistant_message", ui.text(summary))])
+    if asked.blocked and not job.halt.is_hit():
+        job.say("user", f"Not finished yet, a hook asks: {asked.reason}\nDo that, then call done again.")
+        return false
+    job.emit("done", [("summary", ui.text(summary))])
+    return true
+
 async fn work(job: Job, question: str) -> Result[str, str]:
     let cfg = job.cfg
     job.emit("start", [("task", ui.text(question)), ("root", ui.text(job.root)), ("verify", ui.text(job.verify) if job.verify != "" else json.Value.Null)])
@@ -449,6 +547,8 @@ async fn work(job: Job, question: str) -> Result[str, str]:
     var past = Failures(errors=[], patches=[])
     var advised = false
     var verify_asked = false
+    var verify_refused = false
+    var held = false
     for turn in range(cfg.max_turns):
         let reason = stuck_reason(turn, cfg.max_turns, not changed.is_empty())
         if reason != "" and not advised:
@@ -476,15 +576,17 @@ async fn work(job: Job, question: str) -> Result[str, str]:
             Err(e) => job.say("user", f"Invalid tool call ({e}). Reply with exactly one JSON tool call.")
             Ok(tools.Call.Done(summary)) =>
                 job.emit("tool_call", [("call", raw_call(reply.text))])
-                if changed.is_empty() or job.verify == "":
-                    job.emit("done", [("summary", ui.text(summary))])
-                    return Ok(summary)
-                if shell.verify_asks(cfg, job.verify) and not verify_asked:
+                if not changed.is_empty() and job.verify != "" and shell.verify_asks(cfg, job.verify) and not verify_asked:
                     verify_asked = true
                     if not await job.allowed(job.verify):
                         job.emit("denied", [("call", call_json("run", job.verify))])
-                        job.emit("done", [("summary", ui.text(summary))])
+                        verify_refused = true
+                if changed.is_empty() or job.verify == "" or verify_refused:
+                    if await job.may_stop(summary, held):
                         return Ok(summary)
+                    held = true
+                    seen.clear()
+                    continue
                 job.busy(f"Verifying: {job.verify}")
                 let checked = await job.check()
                 job.busy("")
@@ -499,8 +601,12 @@ async fn work(job: Job, question: str) -> Result[str, str]:
                     if planned:
                         progress.verified = true
                         job.emit("progress", [("steps", ui.texts(progress.steps(true, true)))])
-                    job.emit("done", [("summary", ui.text(summary))])
-                    return Ok(summary)
+                    if await job.may_stop(summary, held):
+                        return Ok(summary)
+                    held = true
+                    past = Failures(errors=[], patches=[])
+                    seen.clear()
+                    continue
                 let digest = shell.digest(ran.text, 2500)
                 let first = first_error(digest)
                 var note = failure_note(job.verify, digest, first, past)

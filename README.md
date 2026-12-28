@@ -75,6 +75,44 @@ same tools (path checks, secret blocking, undo). Eval on Qwen3.5-4B, 30 tasks: p
 ~6K vs ~13.5K prompt tokens per task, 8.9 vs 12.8 turns. `code_mode = false` (user or repo config) turns it
 off; then the prompt and grammar are exactly what they were before.
 
+## Hooks
+
+Hooks are your own commands that run around the agent's actions, in the format of Claude Code. Put them in
+`%LOCALAPPDATA%\agent\hooks.json`; `/hooks` lists them. Restart `agent` after a change. A repo cannot add hooks: the agent
+does not read them from the project folder.
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "grep -q 'git push' && { echo 'do not push' >&2; exit 2; }; exit 0" }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Edit|Write", "hooks": [{ "type": "command", "command": "npx prettier --write .", "timeout": 30 }] }
+    ]
+  }
+}
+```
+
+| Event | Runs | Exit code 2 |
+|---|---|---|
+| `UserPromptSubmit` | before a request starts; what it prints is added to the request | the request does not start |
+| `PreToolUse` | before a tool, and before you are asked for approval | the tool does not run |
+| `PostToolUse` | after a tool that succeeded | the model reads the problem |
+| `Stop` | when the task is finished | the agent goes on with the task |
+
+- The tools are `Bash`, `Read`, `Grep`, `Edit` (change a file) and `Write` (create a file). `matcher` is a regular
+  expression for the whole name; without it the hook runs for every tool.
+- The command runs in Git Bash in the project folder and gets a JSON object on stdin: `hook_event_name`, `cwd`,
+  `session_id`, `tool_name`, `tool_input`, `tool_response`, `prompt`, `stop_hook_active`. `$CLAUDE_PROJECT_DIR` is the project.
+- With exit code 2 the model reads stderr. A JSON answer on stdout also works: `decision`, `reason`, `continue`,
+  `permissionDecision` = `deny`, `additionalContext`. `allow` does not skip the approval; `ask` and `updatedInput` block
+  the tool, because they are not supported.
+- **Any other exit code, or no answer in `timeout` seconds (60, at most 600), is shown but does not stop the agent.** A hook that must
+  protect something has to end with 2.
+- Hooks do not run for the verify command, for a command that you type (`!command`, `/bash`), or for a cancelled or failed task.
+  `/undo` restores the files that the agent edited, not other files that a hook changed.
+
 ## Remote control from a phone (`/rc`)
 
 `/rc` in the console lets a phone drive the session: send tasks (queued while one runs), watch the steps

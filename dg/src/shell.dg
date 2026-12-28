@@ -8,6 +8,17 @@ import std.path
 import std.process
 import std.task
 
+struct Launch:
+    command: str
+    input: str
+    env: dict[str, str]
+    limit_ms: int
+
+struct Captured:
+    code: int
+    out: str
+    err: str
+
 struct Ran:
     ok: bool
     text: str
@@ -80,20 +91,29 @@ async fn drain(r: process.Reader) -> str:
             dropped = true
     return ("[... earlier output dropped ...]\n" if dropped else "") + bin.lossy_text(out)
 
-async fn run(cfg: config.Config, root: str, command: str, halt: stop.Stop) -> Result[Ran, str]:
+async fn feed(child: process.Child, input: str):
+    let written = await child.write(input)
+    child.end_input()
+
+async fn capture(cfg: config.Config, root: str, job: Launch, halt: stop.Stop) -> Result[Captured, str]:
     if halt.is_hit():
         return Err("cancelled")
     var how = process.launch()
     how.cwd = root
-    how.stdin = process.Wiring.Nothing
-    match process.start(bash(cfg), ["-c", command], how):
+    how.env = job.env
+    if job.input == "":
+        how.stdin = process.Wiring.Nothing
+    match process.start(bash(cfg), ["-c", job.command], how):
         Err(process.Error.TimedOut) => return Err("cannot start the command")
         Err(process.Error.NotFound(m) | process.Error.PermissionDenied(m) | process.Error.Other(m)) => return Err(f"cannot start the command: {m}")
         Ok(child) =>
             halt.on_fire(fn(): child.kill())
             let printed = drain(child.out)
             let complained = drain(child.err)
-            let code = await child.wait_timeout(cfg.run_timeout_secs * 1000)
+            if job.input != "":
+                let reader = child
+                let feeding = feed(reader, job.input)
+            let code = await child.wait_timeout(job.limit_ms)
             child.kill()
             let leftover = child
             let closing = close_later(leftover)
@@ -104,10 +124,14 @@ async fn run(cfg: config.Config, root: str, command: str, halt: stop.Stop) -> Re
             if halt.is_hit():
                 return Err("cancelled")
             match code:
-                None => return Err(f"command timed out after {cfg.run_timeout_secs}s and was killed")
-                Some(n) =>
-                    let gap = "\n" if out != "" and err != "" and not out.ends_with("\n") else ""
-                    return Ok(Ran(ok=n == 0, text=f"exit code {n}\n" + out + gap + err))
+                None => return Err(f"command timed out after {job.limit_ms / 1000}s and was killed")
+                Some(n) => return Ok(Captured(code=n, out=out, err=err))
+
+async fn run(cfg: config.Config, root: str, command: str, halt: stop.Stop) -> Result[Ran, str]:
+    let limit = cfg.run_timeout_secs * 1000
+    let got = (await capture(cfg, root, Launch(command=command, input="", env={}, limit_ms=limit), halt))?
+    let gap = "\n" if got.out != "" and got.err != "" and not got.out.ends_with("\n") else ""
+    return Ok(Ran(ok=got.code == 0, text=f"exit code {got.code}\n" + got.out + gap + got.err))
 
 fn brief(text: str, limit: int) -> str:
     let short = tools.clip(text, limit)

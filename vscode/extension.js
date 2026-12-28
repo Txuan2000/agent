@@ -81,6 +81,7 @@ function startTask(task) {
           return post({ type: 'edit', id, path: e.path, diff: e.diff });
         }
         case 'denied': return;
+        case 'hook': return post({ type: 'line', cls: 'err', text: `${e.event} hook ${e.blocked ? 'says' : 'failed'}: ${e.text}` });
         case 'verify': return post({ type: 'line', cls: e.ok ? 'ok' : 'err', text: `${e.ok ? '✓' : '✗'} ${e.command}${e.ok ? '' : '\n' + e.output.split('\n').slice(0, 15).join('\n')}` });
         case 'done': return post({ type: 'line', cls: 'ok', text: `Done: ${e.summary}` });
         case 'failed': return post({ type: 'line', cls: 'err', text: `Failed: ${e.reason}` });

@@ -1,0 +1,128 @@
+import std.json
+import std.regex
+
+struct Hook:
+    event: str
+    matcher: str
+    command: str
+    seconds: int
+
+struct Verdict:
+    blocked: bool
+    reason: str
+    context: str
+    problem: str
+
+fn events() -> list[str]:
+    return ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"]
+
+fn quiet() -> Verdict:
+    return Verdict(blocked=false, reason="", context="", problem="")
+
+fn refusal(reason: str) -> Verdict:
+    ensures result.blocked
+    return Verdict(blocked=true, reason=reason if reason != "" else "no reason given", context="", problem="")
+
+fn timeout_ms(seconds: int) -> int:
+    requires seconds >= 1 and seconds <= 600
+    ensures result >= 1000 and result <= 600000
+    return seconds * 1000
+
+fn text_in(v: json.Value, key: str) -> str:
+    return json.get(v, key).and_then(fn(x): json.as_str(x)).unwrap_or("")
+
+fn list_in(v: json.Value, key: str) -> Result[list[json.Value], str]:
+    match json.get(v, key):
+        Some(json.Value.Arr(items)) => return Ok(items)
+        _ => return Err(f"`{key}` must be a list")
+
+fn only_keys(v: json.Value, known: list[str]) -> Result[dict[str, json.Value], str]:
+    match v:
+        json.Value.Obj(fields) =>
+            for key in fields:
+                if not known.contains(key):
+                    return Err(f"`{key}` is not supported (known: {known.join(", ")})")
+            return Ok(fields)
+        _ => return Err("expected an object")
+
+fn whole_name(matcher: str) -> str:
+    return "" if matcher == "*" else matcher
+
+fn one_hook(event: str, matcher: str, v: json.Value) -> Result[Hook, str]:
+    let fields = only_keys(v, ["type", "command", "timeout"])?
+    if text_in(v, "type") != "command":
+        return Err("`type` must be \"command\"")
+    let command = text_in(v, "command")
+    if command.trim() == "":
+        return Err("`command` is missing")
+    var seconds = 60
+    if fields.contains("timeout"):
+        let n = json.as_num(fields["timeout"]).unwrap_or(0.0)
+        if not (n >= 1.0 and n <= 600.0):
+            return Err("`timeout` must be 1 to 600 seconds")
+        seconds = n.to_int()
+    return Ok(Hook(event=event, matcher=matcher, command=command, seconds=seconds))
+
+fn group(event: str, v: json.Value) -> Result[list[Hook], str]:
+    let fields = only_keys(v, ["matcher", "hooks"])?
+    let matcher = whole_name(text_in(v, "matcher"))
+    if fields.contains("matcher") and json.as_str(fields["matcher"]).is_none():
+        return Err("`matcher` must be a text")
+    if matcher != "" and regex.compile(f"^(?:{matcher})$").is_err():
+        return Err(f"`matcher` {matcher} is not a valid regular expression")
+    var out: list[Hook] = []
+    for h in list_in(v, "hooks")?:
+        out.push(one_hook(event, matcher, h)?)
+    return Ok(out)
+
+fn parse(text: str) -> Result[list[Hook], str]:
+    if text.trim() == "":
+        return Ok([])
+    let file = json.parse(text).map_err(fn(e): json.describe(e))?
+    let table = json.get(file, "hooks").unwrap_or(json.Value.Null)
+    let groups = only_keys(table, events()).map_err(fn(e): f"`hooks`: {e}")?
+    var out: list[Hook] = []
+    for event in groups:
+        for g in list_in(table, event)?:
+            out.extend(group(event, g).map_err(fn(e): f"{event}: {e}")?)
+    return Ok(out)
+
+fn applies(h: Hook, event: str, tool: str) -> bool:
+    if h.event != event:
+        return false
+    if h.matcher == "" or tool == "":
+        return true
+    match regex.compile(f"^(?:{h.matcher})$"):
+        Ok(re) => return re.is_match(tool)
+        Err(_) => return true
+
+fn decided(event: str, reply: json.Value) -> Verdict:
+    let detail = json.get(reply, "hookSpecificOutput").unwrap_or(json.Value.Null)
+    if text_in(reply, "decision") == "block":
+        return refusal(text_in(reply, "reason"))
+    if event != "Stop" and json.get(reply, "continue") == Some(json.Value.Bool(false)):
+        return refusal(text_in(reply, "stopReason"))
+    match text_in(detail, "permissionDecision"):
+        "deny" => return refusal(text_in(detail, "permissionDecisionReason"))
+        "ask" => return refusal(f"the hook asks for a confirmation, which this agent cannot do from a hook. {text_in(detail, "permissionDecisionReason")}".trim())
+        _ => pass
+    if json.get(detail, "updatedInput").is_some():
+        return refusal("the hook changes the input of the tool, which this agent does not support")
+    var out = quiet()
+    out.context = text_in(detail, "additionalContext").trim()
+    return out
+
+fn verdict(event: str, code: int, out: str, err: str) -> Verdict:
+    if code == 2:
+        return refusal(err.trim())
+    var got = quiet()
+    if code != 0:
+        got.problem = f"exit code {code}: {(err if err.trim() != "" else out).trim()}"
+        return got
+    if out.trim().starts_with("{"):
+        match json.parse(out):
+            Ok(reply) => return decided(event, reply)
+            Err(e) => got.problem = f"its output is not valid JSON: {json.describe(e)}"
+    elif event == "UserPromptSubmit":
+        got.context = out.trim()
+    return got

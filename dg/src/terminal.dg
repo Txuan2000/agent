@@ -818,6 +818,11 @@ impl Screen:
                     self.note(f"advisor: {ui.text_at(e, "note")}")
             "tool_call" => self.called(json.get(e, "call").unwrap_or(json.Value.Null))
             "denied" => self.draw(self.settle(false) + self.block("denied", 1, "33"))
+            "hook" =>
+                let blocked = ui.bool_at(e, "blocked")
+                let command = printable(ui.text_at(e, "command")).replace("\n", " ")
+                let head = "\n" + self.yellow(f"⚠ {ui.text_at(e, "event")} hook {"says" if blocked else "failed"}") + ("" if blocked else self.dim(": " + fit(command, columns() - 32))) + "\n"
+                self.draw_full(self.settle(true) + head + self.block(ui.text_at(e, "text"), 8, "0"), self.settle(true) + head + self.whole(ui.text_at(e, "text"), "0"))
             "tool_result" =>
                 let tool = ui.text_at(e, "tool")
                 let text = ui.text_at(e, "text")
