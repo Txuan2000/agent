@@ -78,9 +78,15 @@ struct Screen:
     transcript: Rc[list[str]]
     pager: Rc[Option[int]]
     held: Rc[str]
+    full: Rc[bool]
+    shown: Rc[list[str]]
+    laid: Rc[list[str]]
+    laid_cols: Rc[int]
+    top: Rc[int]
+    rolled: Rc[int]
 
 fn screen(lines: thread.Sender[Input], tty: bool, prompting: bool) -> Screen:
-    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("❯ ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), mode=rc("edits"), offers_auto=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None), root=rc(""), commands=rc([]), files=rc(None), picks=rc([]), picked=rc(0), hidden=rc(""), shell=rc(false), help=rc(false), example=rc(true), notice=rc(""), notice_end=rc(0), call=rc(""), steps=rc([]), queue=rc([]), transcript=rc([]), pager=rc(None), held=rc(""))
+    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("❯ ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), mode=rc("edits"), offers_auto=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None), root=rc(""), commands=rc([]), files=rc(None), picks=rc([]), picked=rc(0), hidden=rc(""), shell=rc(false), help=rc(false), example=rc(true), notice=rc(""), notice_end=rc(0), call=rc(""), steps=rc([]), queue=rc([]), transcript=rc([]), pager=rc(None), held=rc(""), full=rc(false), shown=rc([]), laid=rc([]), laid_cols=rc(0), top=rc(-1), rolled=rc(0))
 
 fn columns() -> int:
     match term.size():
@@ -162,6 +168,8 @@ impl Screen:
         let gone = ed.erase()
         self.ed.set(ed)
         let rows = self.above.replace(0)
+        if self.full.get():
+            return ""
         return gone + "\r" + up(rows) + "\u{1b}[J"
 
     fn draw(self, printed: str):
@@ -170,6 +178,7 @@ impl Screen:
     fn draw_full(self, printed: str, full: str):
         if full != "" and self.tty:
             self.transcript.update(fn(v: inout list[str]): keep(v, full))
+            self.record(printed)
         if not self.tty:
             io.write(printed)
             io.flush()
@@ -177,6 +186,9 @@ impl Screen:
         if self.pager.get().is_some():
             self.held.set(self.held.get() + printed)
             self.page()
+            return
+        if self.full.get():
+            self.paint_all()
             return
         let cols = columns()
         var out = "\u{1b}[?2026h" + self.wipe() + printed
@@ -192,6 +204,107 @@ impl Screen:
             out += "\u{1b}[?25h"
         io.write(out + "\u{1b}[?2026l")
         io.flush()
+
+    fn record(self, printed: str):
+        if printed == "":
+            return
+        self.shown.update(fn(v: inout list[str]): keep(v, printed))
+        if self.full.get() and self.laid_cols.get() == columns():
+            let more = laid_out(printed, columns() - 1)
+            self.laid.update(fn(v: inout list[str]): v.extend(more))
+
+    fn all_rows(self) -> list[str]:
+        let cols = columns()
+        if self.laid_cols.get() != cols or self.laid.get().len() > 60000:
+            var rows: list[str] = []
+            for text in self.shown.get():
+                rows.extend(laid_out(text, cols - 1))
+            self.laid.set(rows)
+            self.laid_cols.set(cols)
+        return self.laid.get()
+
+    fn paint_all(self):
+        let (cols, tall) = (columns(), height())
+        let typing = self.asking.get().is_none() and self.prompting.get()
+        let gone = self.wipe()
+        var live = self.live(cols)
+        let bottom = self.input(cols) if typing else ""
+        let used = self.ed.get().p_rows.len() + 1 + (self.below(cols).len() if typing else 0)
+        let fixed = used if typing else 1
+        if live.len() > tall - fixed:
+            live = live.slice(live.len() - (tall - fixed) if tall > fixed else live.len(), live.len())
+        let rows = self.all_rows()
+        let room = tall - fixed - live.len() if tall > fixed + live.len() else 0
+        let last = rows.len() - room if rows.len() > room else 0
+        let from = moved(last if self.top.get() < 0 else self.top.get(), 0, last)
+        var out = "\u{1b}[?2026h\u{1b}[?25l\u{1b}[H"
+        for i in range(room):
+            var row = rows[from + i] if from + i < rows.len() else ""
+            if from < last and i == room - 1:
+                row = self.paint("38;5;147", fit(f"  ↓ {counted(last - from + 1, "more line")} · ctrl+end to follow", cols - 1))
+            out += row + "\u{1b}[0m\u{1b}[K\r\n"
+        for row in live:
+            out += row + "\u{1b}[0m\u{1b}[K\r\n"
+        out += "\u{1b}[J" + bottom + ("\u{1b}[?25h" if typing else "")
+        io.write(out + "\u{1b}[?2026l")
+        io.flush()
+
+    fn scroll(self, move: int):
+        let rows = self.all_rows().len()
+        let fixed = self.live(columns()).len() + (self.ed.get().p_rows.len() + 1 + self.below(columns()).len() if self.asking.get().is_none() else 1)
+        let room = height() - fixed if height() > fixed else 0
+        let last = rows - room if rows > room else 0
+        let at = moved(last if self.top.get() < 0 else self.top.get(), move, last)
+        self.top.set(-1 if at == last else at)
+        self.draw("")
+
+    fn scroll_key(self, e: keys.Event) -> bool:
+        match e:
+            keys.Event.Key(keys.Code.PageUp, _, _, _) => self.scroll(-(height() / 2))
+            keys.Event.Key(keys.Code.PageDown, _, _, _) => self.scroll(height() / 2)
+            keys.Event.Key(keys.Code.Home, true, _, _) => self.scroll(-far())
+            keys.Event.Key(keys.Code.End, true, _, _) => self.scroll(far())
+            keys.Event.Key(keys.Code.Char('l'), true, _, _) =>
+                io.write("\u{1b}[2J")
+                self.draw("")
+            _ => return false
+        return true
+
+    fn arrow(self, step: int):
+        let before = self.rolled.get()
+        if before * step < 0:
+            self.settle_arrows()
+        self.rolled.set(self.rolled.get() + step)
+        if self.rolled.get() == step:
+            let waiting = self.arrows_later()
+
+    fn arrows_later(self) -> task.Task[()]:
+        return settle_soon(self)
+
+    fn settle_arrows(self):
+        let steps = self.rolled.replace(0)
+        if steps == 1 or steps == -1:
+            self.act(keys.Event.Key(keys.Code.Down if steps > 0 else keys.Code.Up, false, false, false))
+        elif steps != 0:
+            self.scroll(steps)
+
+    fn enter_full(self):
+        io.write("\u{1b}[?1049h\u{1b}[?1007h\u{1b}[2J")
+
+    fn set_full(self, on: bool):
+        if not self.tty or on == self.full.get():
+            return
+        if on:
+            io.write(self.wipe())
+            self.full.set(true)
+            self.laid_cols.set(0)
+            self.top.set(-1)
+            self.enter_full()
+        else:
+            let gone = self.wipe()
+            self.full.set(false)
+            io.write("\u{1b}[?1049l" + self.shown.get().join(""))
+        self.draw("")
 
     fn input(self, cols: int) -> str:
         var ed = self.ed.get()
@@ -328,7 +441,7 @@ impl Screen:
         let last = rows.len() - tall if rows.len() > tall else 0
         let shown = self.pager.get().unwrap_or(-1)
         let at = (last if shown < 0 or shown > last else shown) + move
-        return (rows, 0 if at < 0 else last if at > last else at, last)
+        return (rows, moved(at, 0, last), last)
 
     fn page(self):
         let cols = columns()
@@ -344,11 +457,16 @@ impl Screen:
 
     fn open_pager(self):
         self.pager.set(Some(-1))
-        io.write("\u{1b}[?1049h")
+        if not self.full.get():
+            io.write("\u{1b}[?1049h")
         self.page()
 
     fn close_pager(self):
         if self.pager.replace(None).is_some():
+            if self.full.get():
+                self.held.set("")
+                self.draw("")
+                return
             io.write("\u{1b}[?1049l")
             self.draw_full(self.held.replace(""), "")
 
@@ -360,8 +478,8 @@ impl Screen:
             keys.Event.Key(keys.Code.Down, _, _, _) => move = 1
             keys.Event.Key(keys.Code.PageUp, _, _, _) => move = -tall
             keys.Event.Key(keys.Code.PageDown, _, _, _) => move = tall
-            keys.Event.Key(keys.Code.Home, _, _, _) => move = -100000000
-            keys.Event.Key(keys.Code.End, _, _, _) => move = 100000000
+            keys.Event.Key(keys.Code.Home, _, _, _) => move = -far()
+            keys.Event.Key(keys.Code.End, _, _, _) => move = far()
             keys.Event.Key(keys.Code.Esc, _, _, _) | keys.Event.Key(keys.Code.Char('q'), _, _, _) | keys.Event.Key(keys.Code.Char('o'), true, _, _) | keys.Event.Key(keys.Code.Char('c'), true, _, _) =>
                 self.close_pager()
                 return
@@ -415,6 +533,7 @@ impl Screen:
             None => pass
 
     fn submit(self, typed: str):
+        self.top.set(-1)
         let gone = self.wipe()
         var ed = self.ed.get()
         let last = ed.finish()
@@ -570,6 +689,21 @@ impl Screen:
         if self.pager.get().is_some():
             self.pager_key(e)
             return
+        if self.full.get():
+            match e:
+                keys.Event.Key(keys.Code.Up, false, false, false) =>
+                    self.arrow(-1)
+                    return
+                keys.Event.Key(keys.Code.Down, false, false, false) =>
+                    self.arrow(1)
+                    return
+                _ => pass
+            self.settle_arrows()
+            if self.scroll_key(e):
+                return
+        self.act(e)
+
+    fn act(self, e: keys.Event):
         match self.asking.get():
             Some(ask) =>
                 self.menu_key(ask, e)
@@ -909,6 +1043,8 @@ impl Screen:
             Some(kb) =>
                 self.kb.set(Some(kb))
                 self.pumping.set(Some(started(self, kb)))
+        if self.full.get():
+            self.enter_full()
         self.draw("")
 
     fn pause(self):
@@ -916,7 +1052,7 @@ impl Screen:
         self.paused.set(true)
         if not self.tty:
             return
-        io.write(self.wipe() + "\u{1b}[?25h")
+        io.write(self.wipe() + ("\u{1b}[?1049l" if self.full.get() else "") + "\u{1b}[?25h")
         io.flush()
 
 fn label(call: json.Value) -> (str, str):
@@ -949,6 +1085,10 @@ async fn tick(s: Screen):
             s.frame.set((s.frame.get() + 1) % 1000000)
             s.draw("")
         await task.sleep_ms(120)
+
+async fn settle_soon(s: Screen):
+    await task.sleep_ms(10)
+    s.settle_arrows()
 
 async fn read_plain(s: Screen):
     if s.reading.get():
@@ -1099,6 +1239,36 @@ fn keep(v: inout list[str], text: str):
     v.push(text)
     if v.len() > 3000:
         let gone = v.remove(0)
+
+fn far() -> int:
+    ensures result == 100000000
+    return 100000000
+
+fn moved(at: int, move: int, last: int) -> int:
+    requires last >= 0
+    requires at >= -200000000 and at <= 200000000 and move >= -100000000 and move <= 100000000
+    ensures result >= 0 and result <= last
+    ensures at + move < 0 or at + move > last or result == at + move
+    let to = at + move
+    if to < 0:
+        return 0
+    return last if to > last else to
+
+fn laid_out(text: str, cells: int) -> list[str]:
+    var out: list[str] = []
+    for line in text.strip_suffix("\n").unwrap_or(text).split("\n"):
+        out.extend(suggest.flow(line, cells))
+    return out
+
+fn full_file() -> str:
+    return path.join(config.user_dir(), "tui")
+
+fn starts_full() -> bool:
+    return fs.read_text(full_file()).unwrap_or("").trim() == "fullscreen"
+
+fn save_full(on: bool) -> Result[(), str]:
+    fs.create_dir_all(config.user_dir()).map_err(fn(e): config.error_text(e))?
+    return fs.write_text(full_file(), "fullscreen" if on else "default").map_err(fn(e): config.error_text(e))
 
 fn transcript_rows(all: list[str], cells: int) -> list[str]:
     var out: list[str] = []

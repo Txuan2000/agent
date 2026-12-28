@@ -41,6 +41,7 @@ fn builtin() -> list[Command]:
         ("/accept-all", "[on|off]", "run every command without asking (this session)"),
         ("/undo", "", "restore the files changed by the last task"),
         ("/clear", "", "start a new conversation"),
+        ("/tui", "[fullscreen|default]", "fullscreen keeps the input at the bottom; saved for the next start"),
         ("/status", "", "server, model, context use, settings"),
         ("/config", "[user]", "edit the repo config (or the per-user one) in $EDITOR, then reload it"),
         ("/bash", "<command>", "run a bash command now (normal approval applies)"),
@@ -69,7 +70,8 @@ fn help() -> str:
   Esc or Ctrl+C cancels the running task. Prompts typed while a task runs are queued.
   !command runs a bash command at once. @path adds a file to the request.
   Shift+Tab cycles the modes: manual (asks before edits and commands), accept edits (asks before commands), plan.
-  Shift+Enter, Ctrl+J or a trailing \\ adds a line. ↑↓ history, Ctrl+R search, Ctrl+O full transcript."""
+  Shift+Enter, Ctrl+J or a trailing \\ adds a line. ↑↓ history, Ctrl+R search, Ctrl+O full transcript.
+  In fullscreen (/tui fullscreen): mouse wheel or PgUp/PgDn scroll, Ctrl+Home/End jump to the start or the latest, Ctrl+L redraws."""
 
 struct Repl:
     root: str
@@ -118,6 +120,21 @@ fn asks_cloud(r: Repl) -> bool:
     return true
 
 impl Repl:
+    fn tui(self, wanted: str):
+        if not self.s.tty:
+            self.s.note("fullscreen needs a real terminal window")
+            return
+        if wanted == "":
+            self.s.note(f"renderer: {"fullscreen" if self.s.full.get() else "default"} (/tui fullscreen or /tui default)")
+            return
+        if wanted != "fullscreen" and wanted != "default":
+            self.s.note("usage: /tui [fullscreen|default]")
+            return
+        self.s.set_full(wanted == "fullscreen")
+        match terminal.save_full(wanted == "fullscreen"):
+            Ok(_) => self.s.note(f"renderer: {wanted}")
+            Err(e) => self.s.failure(e)
+
     fn keep(self, note: str):
         if self.msgs.get().is_empty():
             let before = self.carry.get()
@@ -438,6 +455,7 @@ async fn command(r: Repl, line: str) -> bool:
             await switch_model(console, rest)
             r.publish_models()
         "/status" => await status(console)
+        "/tui" => r.tui(arg)
         "/clear" =>
             r.msgs.set([])
             r.carry.set("")
@@ -692,6 +710,7 @@ async fn run(cfg: config.Config, root: str):
     if tty:
         s.load_history()
         s.resume()
+    s.set_full(terminal.starts_full())
     let ticking = s.ticks()
     banner(r, up)
     if not up and cfg.openai:
@@ -736,6 +755,7 @@ async fn run(cfg: config.Config, root: str):
     if had_remote:
         await task.sleep_ms(300)
     r.halt_server(true)
+    s.set_full(false)
     s.pause()
     s.keyboard_off()
     if r.copy.get().is_some():
