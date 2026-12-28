@@ -26,15 +26,18 @@ fn masks() -> list[Mask]:
     var out: list[Mask] = []
     for (pattern, with) in [
         ("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]"),
-        ("(?i)\\b((?:api[_-]?key|secret|token|passw(?:or)?d|authorization)\\b\\\\?\"?\\s*[:=]\\s*\\\\?\"?)[^\\s\"'\\\\,;]{6,}", "${1}[REDACTED]"),
-        ("\\bsk-[A-Za-z0-9_-]{20,}", "[REDACTED]"),
-        ("\\bgh[pousr]_[A-Za-z0-9]{30,}", "[REDACTED]"),
-        ("\\bgithub_pat_[A-Za-z0-9_]{30,}", "[REDACTED]"),
-        ("\\bAKIA[0-9A-Z]{16}\\b", "[REDACTED]"),
-        ("\\bxox[abprs]-[A-Za-z0-9-]{10,}", "[REDACTED]"),
-        ("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED JWT]"),
-        ("\\bAIza[0-9A-Za-z_-]{35}\\b", "[REDACTED]"),
-        ("(?i)\\b(AccountKey|SharedAccessSignature|SharedAccessKey)=[^;\\s]+", "${1}=[REDACTED]"),
+        ("(?i)((?:api[_-]?key|access[_-]?key|private[_-]?key|secret|token|passw(?:or)?d|pwd|authorization|credentials?)(?:[_-](?:access[_-]?)?(?:key|id))?\\\\?[\"']?\\s*[:=]\\s*\\\\?[\"']?(?:(?:bearer|basic|token)\\s+)?)[^\\s\"'\\\\,;]{6,}", "${1}[REDACTED]"),
+        ("(?i)(bearer\\s+)[A-Za-z0-9._~+/-]{16,}=*", "${1}[REDACTED]"),
+        ("(\\\\[nrt]|\\b)sk-[A-Za-z0-9_-]{20,}", "${1}[REDACTED]"),
+        ("gh[pousr]_[A-Za-z0-9]{30,}", "[REDACTED]"),
+        ("github_pat_[A-Za-z0-9_]{30,}", "[REDACTED]"),
+        ("(?:hf|npm)_[A-Za-z0-9]{30,}", "[REDACTED]"),
+        ("glpat-[A-Za-z0-9_-]{20,}", "[REDACTED]"),
+        ("AKIA[0-9A-Z]{16}\\b", "[REDACTED]"),
+        ("xox[abprs]-[A-Za-z0-9-]{10,}", "[REDACTED]"),
+        ("eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED JWT]"),
+        ("AIza[0-9A-Za-z_-]{35}\\b", "[REDACTED]"),
+        ("(?i)(AccountKey|SharedAccessSignature|SharedAccessKey)=[^;\\s]+", "${1}=[REDACTED]"),
         ("\\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@", "${1}[REDACTED]@"),
     ]:
         match regex.compile(pattern):

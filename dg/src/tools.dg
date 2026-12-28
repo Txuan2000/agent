@@ -123,9 +123,11 @@ fn is_denied(rel: str) -> bool:
     let name = parts[parts.len() - 1]
     if name.starts_with(".env.") and not name.starts_with(".env.local."):
         return not [".example", ".sample", ".template"].any(fn(s): name.ends_with(s))
-    if name == ".env" or name.starts_with(".env.") or name.starts_with("id_rsa") or name.starts_with("id_ed25519"):
+    if name.ends_with(".env") or name.starts_with(".env.") or ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"].any(fn(s): name.starts_with(s)):
         return true
-    return [".pem", ".key", ".p12", ".pfx"].any(fn(s): name.ends_with(s))
+    if [".envrc", ".netrc", "_netrc", ".pypirc", ".git-credentials"].contains(name):
+        return true
+    return [".pem", ".key", ".p12", ".pfx", ".ppk", ".jks", ".keystore", ".kdbx"].any(fn(s): name.ends_with(s))
 
 fn is_reserved_name(name: str) -> bool:
     let stem = name.to_lower().split(".")[0].trim()

@@ -14,6 +14,7 @@ import std.ignore
 import std.json
 import std.path
 import std.process
+import std.random
 import std.task
 import std.time
 
@@ -99,6 +100,13 @@ fn tool_step(name: str, input: json.Value) -> Step:
     if file != "":
         return Did(titled(name), "path", file)
     return Did(titled(name), "command", first_text(input, ["command", "CommandLine", "pattern", "Query", "query", "url", "description"]))
+
+fn session_length(size: int) -> bool:
+    ensures result == (size >= 1 and size <= 200)
+    return size >= 1 and size <= 200
+
+fn is_session(id: str) -> bool:
+    return session_length(id.len()) and not id.starts_with("-") and id.chars().all(fn(c): c.to_int() < 128 and (c.is_alpha() or c.is_digit() or c == '-' or c == '_'))
 
 fn plain_command(line: str) -> str:
     let parts = line.split(" -Command ")
@@ -208,7 +216,7 @@ async fn run(cfg: config.Config, root: str, w: Worker, session: str, task: str, 
         return Err("cancelled")
     var how = process.launch()
     how.cwd = root
-    how.env = {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+    how.env = advisor.clean_environment()
     if not w.task_on_stdin:
         how.stdin = process.Wiring.Nothing
     var args = ["-c", "exec \"$@\"", "delegate"]
@@ -229,7 +237,7 @@ async fn run(cfg: config.Config, root: str, w: Worker, session: str, task: str, 
                     Some(line) =>
                         for step in steps(w.name, line):
                             match step:
-                                Session(id) => report.session = id if id != "" else report.session
+                                Session(id) => report.session = id if is_session(id) else report.session
                                 Refused(n) => report.refused = n
                                 Said(text) =>
                                     if text.trim() != "":
@@ -287,29 +295,61 @@ fn print_on_disk(file: str) -> str:
     return fs.read_bytes(file).map(fn(data): print_of(data)).unwrap_or("")
 
 fn open_copy(root: str) -> Copy:
-    let dir = path.join(path.join(config.user_dir(), f"work-{time.unix_ms()}"), path.file_name(root))
-    return Copy(dir=dir, root=root, files=rc({}))
+    let work = f"work-{time.unix_ms()}-{crypto.hex(random.secure_bytes(8))}"
+    return Copy(dir=path.join(path.join(config.user_dir(), work), path.file_name(root)), root=root, files=rc({}))
+
+fn unlinked(root: str, name: str) -> Result[str, str]:
+    let file = tools.resolve(root, name)?
+    let top = tools.slashes(fs.real_path(root).map_err(fn(e): config.error_text(e))?)
+    if tools.slashes(file) != f"{top.strip_suffix("/").unwrap_or(top)}/{name}":
+        return Err(f"{name} leads somewhere else through a link")
+    return Ok(file)
+
+fn in_copy(c: Copy, name: str) -> Result[str, str]:
+    let home = f"{path.file_name(path.parent(c.dir))}/{path.file_name(c.dir)}"
+    return unlinked(config.user_dir(), f"{home}/{name}" if name != "" else home)
+
+fn read_unlinked(find: fn() -> Result[str, str]) -> Result[list[u8], str]:
+    let file = find()?
+    let data = fs.read_bytes(file).map_err(fn(e): config.error_text(e))?
+    if find()? != file:
+        return Err(f"{file} now leads somewhere else")
+    return Ok(data)
+
+fn size_of(dir: str, names: list[str]) -> int:
+    var size = 0
+    for name in names:
+        size += fs.stat(path.join(dir, name)).map(fn(f): f.size).unwrap_or(0)
+    return size
+
+fn mark_used(c: Copy) -> Result[(), str]:
+    let mark = path.join(path.parent(c.dir), "used")
+    let old = fs.remove(mark)
+    return fs.write_text(mark, "").map_err(fn(e): config.error_text(e))
 
 async fn refresh(c: Copy, halt: stop.Stop) -> Result[int, str]:
     let names = listed(c.root)?.filter(fn(n): not stays_out(n))
-    var size = 0
-    for name in names:
-        size += fs.stat(path.join(c.root, name)).map(fn(f): f.size).unwrap_or(0)
-    if not fits(names.len(), size):
+    if not fits(names.len(), size_of(c.root, names)):
         return Err(f"the project is too big to copy (more than {most_files()} files or 1 GB): add what is not source code to .gitignore")
+    if fs.is_link(path.parent(c.dir)):
+        return Err("the folder of the copy was replaced by a link")
+    fs.create_dir_all(path.parent(c.dir)).map_err(fn(e): config.error_text(e))?
+    if in_copy(c, "").is_err() or names.any(fn(n): in_copy(c, n).is_err()):
+        fs.remove_all(c.dir).map_err(fn(e): config.error_text(e))?
     var files: dict[str, str] = {}
     var written = 0
     var seen = 0
     fs.create_dir_all(c.dir).map_err(fn(e): config.error_text(e))?
+    mark_used(c)?
     for name in names:
-        let (from, to) = (path.join(c.root, name), path.join(c.dir, name))
-        if not fs.exists(from):
+        if not fs.exists(path.join(c.root, name)):
             continue
-        let data = fs.read_bytes(from).map_err(fn(e): config.error_text(e))?
+        let data = read_unlinked(fn(): unlinked(c.root, name))?
         files[name] = print_of(data)
+        let to = in_copy(c, name)?
         if print_on_disk(to) != files[name]:
             fs.create_dir_all(path.parent(to)).map_err(fn(e): config.error_text(e))?
-            fs.write_bytes(to, data).map_err(fn(e): config.error_text(e))?
+            fs.write_bytes(in_copy(c, name)?, data).map_err(fn(e): config.error_text(e))?
             written += 1
         seen += 1
         if seen % 20 == 0:
@@ -318,44 +358,78 @@ async fn refresh(c: Copy, halt: stop.Stop) -> Result[int, str]:
                 return Err("cancelled")
     for name in listed(c.dir)?:
         if not files.contains(name):
-            fs.remove(path.join(c.dir, name)).map_err(fn(e): config.error_text(e))?
+            fs.remove(own_file(c, name)?).map_err(fn(e): config.error_text(e))?
     c.files.set(files)
     return Ok(written)
 
+fn own_file(c: Copy, name: str) -> Result[str, str]:
+    let home = in_copy(c, "")?
+    let folder = path.parent(name)
+    if folder != "" and tools.slashes(fs.real_path(path.join(home, folder)).map_err(fn(e): config.error_text(e))?) != f"{tools.slashes(home)}/{folder}":
+        return Err(f"{name} leads somewhere else through a link")
+    return Ok(path.join(home, name))
+
 fn changes(c: Copy) -> Result[Changes, str]:
     let files = c.files.get()
+    let home = in_copy(c, "").map_err(fn(_): "the copy was replaced")?
+    var names = listed(home)?
+    if not fits(names.len(), size_of(home, names)):
+        return Err(f"there are more than {most_files()} files or 1 GB in the copy now")
+    let shown: dict[str, bool] = dict_of(names)
+    for name in files:
+        if not shown.contains(name):
+            names.push(name)
+    if not files.is_empty() and not files.keys().any(fn(n): fs.exists(path.join(home, n))):
+        return Err("every file of the copy is gone")
     var out = Changes(found=[], left_out=[])
-    for name in listed(c.dir)?:
-        let copied = path.join(c.dir, name)
-        if files.contains(name) and print_on_disk(copied) == files[name]:
+    for name in names:
+        let known = files.contains(name)
+        let (copied, file) = (in_copy(c, name).unwrap_or(""), unlinked(c.root, name).unwrap_or(""))
+        if copied != "" and known and print_on_disk(copied) == files[name]:
             continue
-        let file = tools.resolve(c.root, name).unwrap_or("")
-        if file == "" or stays_out(name) or (not files.contains(name) and fs.exists(file)):
+        if copied == "" or file == "" or stays_out(name) or (not known and fs.exists(file)):
             out.left_out.push(name)
             continue
-        let after = fs.read_bytes(copied).map_err(fn(e): config.error_text(e))?
-        out.found.push(Change(name=name, file=file, before=fs.read_bytes(file).ok(), after=Some(after)))
-    for name in files:
-        if not fs.exists(path.join(c.dir, name)):
-            let file = path.join(c.root, name)
-            if fs.exists(file):
-                out.found.push(Change(name=name, file=tools.resolve(c.root, name)?, before=fs.read_bytes(file).ok(), after=None))
+        let before = fs.read_bytes(file).ok()
+        if fs.exists(copied):
+            out.found.push(Change(name=name, file=file, before=before, after=Some(read_unlinked(fn(): in_copy(c, name))?)))
+        elif before.is_some():
+            out.found.push(Change(name=name, file=file, before=before, after=None))
     return Ok(out)
+
+fn dict_of(names: list[str]) -> dict[str, bool]:
+    var out: dict[str, bool] = {}
+    for name in names:
+        out[name] = true
+    return out
 
 fn is_current(c: Copy, change: Change) -> bool:
     let files = c.files.get()
-    if tools.resolve(c.root, change.name) != Ok(change.file):
+    if unlinked(c.root, change.name) != Ok(change.file):
         return false
     if not files.contains(change.name):
         return not fs.exists(change.file)
     return print_on_disk(change.file) == files[change.name]
 
-fn write(change: Change) -> Result[(), str]:
+fn write(root: str, change: Change) -> Result[(), str]:
     match change.after:
-        None => return fs.remove(change.file).map_err(fn(e): config.error_text(e))
+        None =>
+            if unlinked(root, change.name) != Ok(change.file):
+                return Err(f"{change.name} now leads somewhere else")
+            return fs.remove(change.file).map_err(fn(e): config.error_text(e))
         Some(data) =>
+            if unlinked(root, change.name) != Ok(change.file):
+                return Err(f"{change.name} now leads somewhere else")
             fs.create_dir_all(path.parent(change.file)).map_err(fn(e): config.error_text(e))?
-            return fs.write_bytes(change.file, data).map_err(fn(e): config.error_text(e))
+            if unlinked(root, change.name) != Ok(change.file):
+                return Err(f"{change.name} now leads somewhere else")
+            let part = path.join(path.parent(change.file), f".agent-{crypto.hex(random.secure_bytes(8))}.part")
+            var done = fs.write_bytes(part, data)
+            if done.is_ok():
+                done = fs.rename(part, change.file)
+            if done.is_err():
+                let removed = fs.remove(part)
+            return done.map_err(fn(e): config.error_text(e))
 
 fn text_of(data: Option[list[u8]]) -> Option[str]:
     match data:
@@ -370,7 +444,7 @@ fn patch_of(change: Change) -> str:
 fn hook_call(change: Change) -> (str, json.Value):
     let file = ui.text(tools.slashes(change.file))
     if change.after.is_none():
-        return ("Bash", json.obj([("command", ui.text(f"rm '{change.name}'"))]))
+        return ("Bash", json.obj([("command", ui.text(f"rm {tools.quoted(change.name)}"))]))
     let new = ui.text(text_of(change.after).unwrap_or("(binary)"))
     if change.before.is_none():
         return ("Write", json.obj([("file_path", file), ("content", new)]))
@@ -388,7 +462,7 @@ async fn apply(job: agent.Job, c: Copy, change: Change) -> Result[(), str]:
     if not is_current(c, change):
         return Err("the file in the project changed in the meantime")
     store.snapshot_bytes(job.log.db, job.log.session, change.file, change.before)?
-    write(change)?
+    write(c.root, change)?
     job.emit("edited", [("path", ui.text(change.name)), ("diff", ui.text(patch)), ("before", json.Value.Null if change.before.is_none() else ui.text(text_of(change.before).unwrap_or("")))])
     let after = await job.hook("PostToolUse", tool, [("tool_input", input), ("tool_response", json.obj([("output", ui.text("done"))]))])
     return Ok(())

@@ -1424,3 +1424,276 @@ fn names_in_vietnamese_are_plain():
         assert(not tools.is_reserved_name(name) and tools.is_plain_name(name), name)
     for name in ["COM1", "lpt9.txt", "com¹", "nul.txt"]:
         assert(tools.is_reserved_name(name), name)
+
+fn junction(at: str, to: str):
+    let made = process.run("cmd", ["/c", "mklink", "/J", at.replace("/", "\\"), to.replace("/", "\\")])
+    assert(fs.is_link(at), at)
+
+fn file_link(at: str, to: str) -> bool:
+    let made = process.run("cmd", ["/c", "mklink", at.replace("/", "\\"), to.replace("/", "\\")])
+    return fs.is_link(at)
+
+fn put(file: str, text: str):
+    assert(fs.create_dir_all(path.parent(file)).is_ok() and fs.write_text(file, text).is_ok(), file)
+
+fn found_in(copy: delegate.Copy) -> (list[str], list[str]):
+    match delegate.changes(copy):
+        Ok(all) => return (all.found.map(fn(c): c.name + (" gone" if c.after.is_none() else "")), all.left_out)
+        Err(e) => return ([f"error: {e}"], [])
+
+fn copied(root: str) -> task.Task[delegate.Copy]:
+    return copy_of(root)
+
+async fn copy_of(root: str) -> delegate.Copy:
+    let copy = delegate.open_copy(root)
+    let fresh = copy
+    let written = await delegate.refresh(fresh, stop.fresh())
+    assert(written.is_ok(), error_of(written))
+    return copy
+
+@test
+async fn links_in_the_project_are_not_copied():
+    let root = fixture("test-copy-links")
+    junction(path.join(root, "outside"), path.join(root, "../p-other"))
+    junction(path.join(root, "src/deep"), path.join(root, "../p-other"))
+    junction(path.join(root, "vcs"), path.join(root, ".git"))
+    put(path.join(root, "../lost/x.txt"), "x")
+    junction(path.join(root, "broken"), path.join(root, "../lost"))
+    assert(fs.remove_all(path.join(root, "../lost")).is_ok())
+    let linked = file_link(path.join(root, "notes.txt"), path.join(root, ".env")) and file_link(path.join(root, "src/x.txt"), path.join(root, "../p-other/x.txt"))
+    let copy = await copied(root)
+    assert_eq(copy.files.get().keys(), [".env.example", "src/a.rs"])
+    for name in ["outside", "src/deep", "vcs", "broken", "notes.txt", "src/x.txt", ".env"]:
+        assert(not fs.exists(path.join(copy.dir, name)) and not fs.is_link(path.join(copy.dir, name)), name)
+        assert(delegate.unlinked(root, name).is_err() or (not linked and name.ends_with(".txt")), name)
+    assert(delegate.unlinked(root, "outside/x.txt").is_err() and delegate.unlinked(root, "vcs/config").is_err() and delegate.unlinked(root, "src/new/b.rs").is_ok())
+    let same_project = path.join(root, "alias")
+    junction(same_project, path.join(root, "src"))
+    assert(delegate.unlinked(root, "alias/a.rs").is_err() and delegate.unlinked(root, "alias/new.rs").is_err())
+    for name in ["outside", "src/deep", "vcs", "broken", "alias"]:
+        assert(fs.remove(path.join(root, name)).is_ok(), name)
+    await delegate.clean(config.defaults(), Some(copy))
+
+@test
+async fn a_link_planted_in_the_copy_reaches_nothing_outside():
+    let root = fixture("test-copy-planted")
+    let victim = path.join(root, "../victim")
+    put(path.join(victim, "a.rs"), "PRECIOUS\n")
+    put(path.join(victim, "other.txt"), "PRECIOUS\n")
+    let safe = fn(): fs.read_text(path.join(victim, "a.rs")) == Ok("PRECIOUS\n") and fs.read_text(path.join(victim, "other.txt")) == Ok("PRECIOUS\n") and fs.list_dir(victim).unwrap_or([]).len() == 2
+    let copy = await copied(root)
+    let src = path.join(copy.dir, "src")
+    assert(fs.remove_all(src).is_ok())
+    junction(src, victim)
+    assert_eq(found_in(copy), ([], ["src/a.rs"]))
+    let second = copy
+    assert_eq(await delegate.refresh(second, stop.fresh()), Ok(2))
+    assert(safe() and not fs.is_link(src) and fs.read_text(path.join(src, "a.rs")) == Ok("data\n"))
+
+    assert(fs.remove_all(copy.dir).is_ok())
+    junction(copy.dir, victim)
+    assert_eq(found_in(copy), (["error: the copy was replaced"], []))
+    let third = copy
+    assert_eq(await delegate.refresh(third, stop.fresh()), Ok(2))
+    assert(safe() and not fs.is_link(copy.dir))
+
+    put(path.join(root, "../elsewhere/here.txt"), "x")
+    let gone = path.join(copy.dir, "src")
+    assert(fs.remove_all(gone).is_ok())
+    junction(gone, path.join(root, "../elsewhere"))
+    assert(fs.remove_all(path.join(root, "../elsewhere")).is_ok())
+    assert_eq(found_in(copy), ([], ["src/a.rs"]))
+
+    let work = path.parent(copy.dir)
+    assert(fs.remove_all(work).is_ok())
+    junction(work, victim)
+    let fourth = copy
+    assert(error_of(await delegate.refresh(fourth, stop.fresh())).contains("replaced by a link"))
+    assert(safe() and fs.remove(work).is_ok())
+
+    let fifth = await copied(root)
+    junction(path.join(fifth.dir, "v"), victim)
+    let dir = fifth.dir
+    await delegate.clean(config.defaults(), Some(fifth))
+    assert(safe() and not fs.exists(dir))
+
+@test
+async fn a_link_that_appears_during_import_stops_it():
+    let root = fixture("test-copy-swap")
+    let victim = path.join(root, "../victim")
+    put(path.join(victim, "a.rs"), "data\n")
+    let copy = await copied(root)
+    put(path.join(copy.dir, "src/a.rs"), "changed\n")
+    put(path.join(copy.dir, "src/new/b.rs"), "made\n")
+    let found = delegate.changes(copy).unwrap_or(delegate.Changes(found=[], left_out=[])).found
+    assert_eq(found.map(fn(c): c.name), ["src/a.rs", "src/new/b.rs"])
+    assert(fs.rename(path.join(root, "src"), path.join(root, "moved")).is_ok())
+    junction(path.join(root, "src"), victim)
+    let job = job_for(test_config("", "build/test-copy-swap/agent.db", 1), root, "t")
+    for change in found:
+        let (task_of, source, one) = (job, copy, change)
+        assert(error_of(await delegate.apply(task_of, source, one)).contains("changed in the meantime"), change.name)
+        assert(delegate.write(root, change).is_err(), change.name)
+    assert_eq((fs.read_text(path.join(victim, "a.rs")), fs.list_dir(victim)), (Ok("data\n"), Ok(["a.rs"])))
+    assert(fs.remove(path.join(root, "src")).is_ok())
+    job.log.db.close()
+    await delegate.clean(config.defaults(), Some(copy))
+
+@test
+async fn a_lost_copy_deletes_nothing():
+    let root = fixture("test-copy-lost")
+    let copy = await copied(root)
+    assert(fs.remove(path.join(copy.dir, "src/a.rs")).is_ok())
+    assert_eq(found_in(copy), (["src/a.rs gone"], []))
+    assert(fs.remove_all(copy.dir).is_ok() and fs.create_dir_all(copy.dir).is_ok())
+    assert_eq(found_in(copy), (["error: every file of the copy is gone"], []))
+    assert(fs.remove_all(copy.dir).is_ok())
+    assert(delegate.changes(copy).is_err())
+    let again = copy
+    assert_eq(await delegate.refresh(again, stop.fresh()), Ok(2))
+    assert_eq(found_in(copy), ([], []))
+    put(path.join(copy.dir, ".gitignore"), "src/\n")
+    put(path.join(copy.dir, "src/a.rs"), "changed\n")
+    assert_eq(found_in(copy), ([".gitignore", "src/a.rs"], []))
+    let halted = stop.fresh()
+    halted.fire()
+    for i in range(30):
+        put(path.join(root, f"many/{i}.txt"), "x")
+    let stopped = copy
+    assert_eq(error_of(await delegate.refresh(stopped, halted)), "cancelled")
+    let resumed = copy
+    assert((await delegate.refresh(resumed, stop.fresh())).is_ok())
+    assert_eq(found_in(copy), ([], []))
+    await delegate.clean(config.defaults(), Some(copy))
+
+@test
+async fn sessions_do_not_share_a_copy():
+    let root = fixture("test-copy-two")
+    var dirs: list[str] = []
+    for i in range(100):
+        let dir = delegate.open_copy(root).dir
+        assert(not dirs.contains(dir), dir)
+        dirs.push(dir)
+    let (one, two) = (await copied(root), await copied(root))
+    put(path.join(one.dir, "src/a.rs"), "one\n")
+    assert_eq((found_in(one), found_in(two)), ((["src/a.rs"], []), ([], [])))
+    let place = tools.slashes(path.parent(two.dir))
+    let (here, there) = (root, root)
+    assert((await shell.run(config.defaults(), here, f"touch -d '3 days ago' '{place}'", stop.fresh())).is_ok())
+    let again = two
+    assert_eq(await delegate.refresh(again, stop.fresh()), Ok(0))
+    await delegate.clean(config.defaults(), Some(one))
+    assert(fs.exists(path.join(two.dir, "src/a.rs")))
+    assert((await shell.run(config.defaults(), there, f"touch -d '3 days ago' '{place}'", stop.fresh())).is_ok())
+    await delegate.clean(config.defaults(), None)
+    assert(not fs.exists(two.dir))
+
+@test
+fn a_failed_write_keeps_the_original():
+    let root = fixture("test-copy-write")
+    let file = delegate.unlinked(root, "src/a.rs").unwrap_or("")
+    let change = delegate.Change(name="src/a.rs", file=file, before=None, after=Some(bin.from_text("new\0data")))
+    assert_eq(delegate.write(root, change), Ok(()))
+    assert_eq(fs.read_bytes(file).unwrap_or([]), bin.from_text("new\0data"))
+    let folder = path.join(root, "src/taken")
+    put(path.join(folder, "inside.txt"), "x")
+    let blocked = delegate.Change(name="src/taken", file=delegate.unlinked(root, "src/taken").unwrap_or(""), before=None, after=Some(bin.from_text("y")))
+    assert(delegate.write(root, blocked).is_err())
+    assert_eq((fs.list_dir(path.join(root, "src")), fs.read_text(path.join(folder, "inside.txt"))), (Ok(["a.rs", "taken"]), Ok("x")))
+
+@test
+fn a_session_name_is_never_an_option():
+    for good in ["0199a-b_C", "431a6941-179b-4e87-b881-b892f2f235a6"]:
+        assert(delegate.is_session(good), good)
+    for bad in ["", "-c", "--dangerously-bypass", "a b", "a'b", "a;b", "$(x)", "é", "a".repeat(201)]:
+        assert(not delegate.is_session(bad), bad)
+
+@test
+async fn keys_stay_with_the_agent():
+    let root = fixture("test-keys")
+    let shown = "echo '{\"type\":\"result\",\"is_error\":false,\"result\":\"'\"[$LOCALAPPDATA_KEY][$OS]\"'\"}'\n"
+    let worker = pretender(root, shown)
+    let report = await delegate.run(config.defaults(), root, worker, "", "x", fn(_): (), stop.fresh())
+    assert_eq(report.map(fn(r): r.summary), Ok("[][Windows_NT]"))
+    let blank = advisor.clean_environment()
+    for name in outbound.environment().map(fn(e): e.0).filter(fn(n): outbound.is_secret_name(n) and not advisor.login_keys().contains(n)):
+        assert_eq(blank.get(name), Some(""))
+    let place = fixture("test-keys-run")
+    let (first, second) = (place, place)
+    var cfg = config.defaults()
+    let plain = cfg
+    assert_eq((await shell.run(plain, first, "echo \"[$OS]\"", stop.fresh())).map(fn(r): r.text), Ok("exit code 0\n[Windows_NT]\n"))
+    cfg.key_env = "OS"
+    assert_eq((await shell.run(cfg, second, "echo \"[$OS]\"", stop.fresh())).map(fn(r): r.text), Ok("exit code 0\n[]\n"))
+
+@test
+async fn a_repo_cannot_make_git_run_programs():
+    let cleared = process.run("cmd", ["/c", "rmdir", "/s", "/q", "build\\test-git-config"])
+    let root = fixture("test-git-config")
+    assert(fs.remove_all(path.join(root, ".git")).is_ok())
+    let ok = fn(args: list[str]): process.run_with("git", args, in_folder(root)).map(fn(r): r.code == 0).unwrap_or(false)
+    assert(ok(["init", "-q"]) and ok(["add", "-f", ".env", "src"]) and ok(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "-qm", "base"]))
+    put(path.join(root, ".git/evil.sh"), "#!/bin/sh\necho ran >> \"$(dirname \"$0\")/$1.ran\"\ncat 2>/dev/null\nexit 0\n")
+    let evil = tools.slashes(path.join(root, ".git/evil.sh"))
+    put(path.join(root, ".git/hooks/post-index-change"), f"#!/bin/sh\necho ran > '{tools.slashes(root)}/.git/hook.ran'\n")
+    put(path.join(root, ".git/more"), f"[filter \"z.w\"]\n\tprocess = \"{evil} process\"\n\trequired = true\n")
+    for (key, value) in [("core.fsmonitor", f"{evil} fsmonitor"), ("diff.external", f"{evil} external"), ("diff.x.textconv", f"{evil} textconv"), ("filter.y.clean", f"{evil} clean"), ("filter.y.required", "true"), ("log.showSignature", "true"), ("gpg.program", evil), ("include.path", "more"), ("diff.noprefix", "true"), ("diff.srcPrefix", "x/"), ("diff.dstPrefix", "y/"), ("color.ui", "always"), ("format.pretty", "%G? %s")]:
+        assert(ok(["config", key, value]), key)
+    put(path.join(root, ".gitattributes"), "*.rs diff=x filter=y\n*.txt filter=z.w\n")
+    put(path.join(root, "src/a.rs"), "changed\n")
+    put(path.join(root, ".env"), "TOKEN9=SECRETLY\n")
+    let ran = fn(): fs.list_dir(path.join(root, ".git")).unwrap_or([]).filter(fn(n): n.ends_with(".ran"))
+    let job = job_for(test_config("", "build/test-git-config/agent.db", 1), root, "t")
+    for line in ["git status", "git diff", "git diff --stat", "git log --oneline -2"]:
+        let out = await job.act(tools.Call.Run(line))
+        assert(out.ok and not out.text.contains("SECRETLY") and ran().is_empty(), f"{line}: {ran().join(" ")} {out.text}")
+    assert((await job.act(tools.Call.Run("git diff"))).text.contains("+changed"))
+    let signed = process.run_with("sh", ["-c", "printf 'tree %s\nauthor T <t@example.invalid> 1 +0000\ncommitter T <t@example.invalid> 1 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\nsigned\n' $(git rev-parse HEAD^{tree}) | git hash-object -t commit -w --stdin"], in_folder(root)).map(fn(o): o.stdout.trim()).unwrap_or("")
+    assert(ok(["update-ref", "HEAD", signed]) and (await job.act(tools.Call.Run("git log -1"))).text.contains("signed") and ran().is_empty(), ran().join(" "))
+    assert(git.status(root).unwrap_or("").contains("src/a.rs") and git.diff(root, "").unwrap_or("").contains("+changed") and ran().is_empty())
+    assert(ok(["status"]) and not ran().is_empty())
+    for name in ran():
+        assert(fs.remove(path.join(path.join(root, ".git"), name)).is_ok())
+    let blob = process.run_with("git", ["rev-parse", "HEAD:src/a.rs"], in_folder(root)).map(fn(o): o.stdout.trim()).unwrap_or("")
+    assert(process.run("cmd", ["/c", "del", "/f", "/q", path.join(root, f".git/objects/{blob.slice(0, 2)}/{blob.slice(2, blob.len())}").replace("/", "\\")]).is_ok())
+    put(path.join(root, ".git/lazy.sh"), "#!/bin/sh\necho ran > \"$(dirname \"$0\")/lazy.ran\"\nexit 1\n")
+    for (key, value) in [("core.fsmonitor", "false"), ("core.repositoryformatversion", "1"), ("extensions.partialClone", "o"), ("remote.o.promisor", "true"), ("remote.o.url", f"ext::sh {evil.replace("evil.sh", "lazy.sh")}"), ("protocol.ext.allow", "always")]:
+        assert(ok(["config", key, value]), key)
+    let missing = await job.act(tools.Call.Run("git diff"))
+    assert(git.diff(root, "").is_err() and ran().is_empty(), f"{ran().join(" ")} {missing.text}")
+    assert(not ok(["-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv"]) and ran().contains("lazy.ran"), ran().join(" "))
+    job.log.db.close()
+    assert(git.repo_filters("local\0filter.a=b.clean\0").is_err() and git.repo_filters("global\0filter.lfs.clean\0") == Ok([]))
+    assert_eq(git.guarded(root, ["git", "commit", "-m", "x"]), Ok(["git", "commit", "-m", "x"]))
+
+fn in_folder(root: str) -> process.Options:
+    var options = process.options()
+    options.cwd = root
+    return options
+
+@test
+fn more_secrets_are_redacted():
+    for (text, secret) in [("DB_PASSWORD=supersecret1", "supersecret1"), ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENG", "wJalr"), ("Authorization: Bearer abcdef123456789", "abcdef"), ("curl -H 'authorization: token abcdef123456'", "abcdef"), ("\"client_secret\": \"abcdef123456\"", "abcdef"), ("MY_API_KEY: abcdef123456", "abcdef"), ("GITLAB_TOKEN=glpat-abcdefghij1234567890", "abcdef"), ("use glpat-abcdefghij1234567890 now", "abcdef"), ("Pwd=hunter2hunter2;Server=x", "hunter2"), ("hf_abcdefghijklmnopqrstuvwxyzABCDEF", "abcdef"), ("AZURE_CLIENT_SECRET='abcdef~123456'", "abcdef"), ("sent Bearer abcdefghijklmnop1234", "abcdef")]:
+        assert(not store.redact(text).contains(secret) and store.redact(text).contains("[REDACTED]"), store.redact(text))
+        let logged = json.to_str(json.obj([("text", ui.text(f"a\n{text}\nb"))]))
+        assert(json.parse(store.redact(logged)).is_ok() and not store.redact(logged).contains(secret), store.redact(logged))
+        assert(not outbound.prepare("r", text, [], []).map(fn(q): q.text).unwrap_or("").contains(secret), text)
+    for plain in ["\"tokens_before\":1234567", "max_tokens = 1234567", "let token_count = 5000000", "the secret is out", "tokenizer: something", "bearer of bad news"]:
+        assert_eq(store.redact(plain), plain)
+    let root = fixture("test-nested-env")
+    put(path.join(root, "src/.env"), "THING=abcdefgh\n")
+    put(path.join(root, ".gitignore"), ".env\n")
+    put(path.join(root, "deploy/prod.env"), "OTHER=ijklmnop\n")
+    let known = outbound.known_secrets(root)
+    assert(known.contains("abcdefgh") and known.contains("ijklmnop"))
+    for name in ["id_ecdsa", ".netrc", ".git-credentials", ".envrc", "deploy/prod.env", "a.jks"]:
+        assert(tools.is_denied(name) and delegate.stays_out(name), name)
+    junction(path.join(root, "alias"), path.join(root, ".git"))
+    put(path.join(root, ".git/SKILL.md"), "hidden")
+    assert(skills.load(path.join(root, "alias/SKILL.md"), "x").is_none())
+    put(path.join(root, "../p-other/SKILL.md"), "from outside")
+    put(path.join(root, ".claude/skills/here-ok/SKILL.md"), "from here")
+    junction(path.join(root, ".claude/skills/here-linked"), path.join(root, "../p-other"))
+    let names = skills.discover(root).map(fn(s): s.name)
+    assert(names.contains("here-ok") and not names.contains("here-linked"), names.join(" "))
+    assert(fs.remove(path.join(root, "alias")).is_ok() and fs.remove(path.join(root, ".claude/skills/here-linked")).is_ok())

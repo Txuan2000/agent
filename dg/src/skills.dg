@@ -45,6 +45,8 @@ fn field(meta: str, key: str) -> str:
     return ""
 
 fn load(file: str, other_name: str) -> Option[Skill]:
+    if tools.is_denied(fs.real_path(file).unwrap_or(file)):
+        return None
     match fs.read_text(file):
         Err(_) => return None
         Ok(text) =>
@@ -57,20 +59,27 @@ fn load(file: str, other_name: str) -> Option[Skill]:
 
 fn discover(root: str) -> list[Skill]:
     var out: list[Skill] = []
+    let own = fn(file: str): tools.resolve(root, file.slice(root.len() + 1, file.len())).is_ok()
     for base in [root, os.env("USERPROFILE").unwrap_or("")]:
         if base == "":
             continue
         let home = path.join(base, ".claude")
         var found: list[Skill] = []
         for name in fs.list_dir(path.join(home, "skills")).unwrap_or([]):
-            match load(path.join(path.join(path.join(home, "skills"), name), "SKILL.md"), name):
+            let file = path.join(path.join(path.join(home, "skills"), name), "SKILL.md")
+            if base == root and not own(file):
+                continue
+            match load(file, name):
                 Some(s) => found.push(s)
                 None => pass
         for name in fs.list_dir(path.join(home, "commands")).unwrap_or([]):
             match name.strip_suffix(".md"):
                 None => pass
                 Some(stem) =>
-                    match load(path.join(path.join(home, "commands"), name), stem):
+                    let file = path.join(path.join(home, "commands"), name)
+                    if base == root and not own(file):
+                        continue
+                    match load(file, stem):
                         Some(s) => found.push(s)
                         None => pass
         for s in found:

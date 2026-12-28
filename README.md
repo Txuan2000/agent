@@ -51,7 +51,7 @@ when verification fails twice or it is stuck, and `/ask <question>` asks directl
 does the work; the cloud model only advises. Before anything leaves the machine:
 
 1. secret files (`.env`, keys) are never read by the agent at all;
-2. every value from the repo's `.env*` files and from secret-named environment variables is removed;
+2. every value from the repo's `.env*` files, also in subfolders, and from secret-named environment variables is removed;
 3. common credential formats (API keys, tokens, JWTs, private keys, `user:pass@` URLs) are masked;
 4. terms in `cloud_mask` become `TERM_n` and are restored in the answer;
 5. only the task and the last few steps are sent, never the whole conversation or files;
@@ -81,10 +81,13 @@ off; then the prompt and grammar are exactly what they were before.
 Its messages and actions appear in the console (and on the phone).
 
 - **It works on a copy of the project**, in a temporary folder. The copy leaves out secret files such as `.env`, what `.gitignore`
-  excludes, the git history, and settings that other agents would run from the project (`.claude`, `.codex`, `.mcp.json` and the like).
+  excludes, links (symbolic links and junctions), the git history, and settings that other agents would run from the project (`.claude`, `.codex`, `.mcp.json` and the like).
 - When it is finished, its changes come into the project like the agent's own edits: manual mode asks for every file, your
   `PreToolUse` and `PostToolUse` hooks run, a file that you changed in the meantime is left alone, and the verify command runs.
-  `/undo` takes everything back, also binary files.
+  `/undo` takes everything back, also binary files. A changed file that is behind a link, or a copy that was emptied or replaced,
+  is reported and not taken over.
+- **Environment variables with a secret-looking name are blanked for it**, except the usual sign-in variables of these agents
+  (such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GH_TOKEN`).
 - If it is cancelled (Esc) or fails, nothing in the project changes.
 - The same command again goes on in the same session; `/clear` starts a new one. The local model gets the answer and the list of
   changed files, so you can go on from there.

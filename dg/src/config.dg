@@ -23,6 +23,7 @@ struct Config:
     server: str
     model: str
     api_key: Option[str]
+    key_env: str
     openai: bool
     max_turns: int
     db: str
@@ -53,7 +54,7 @@ struct Config:
     serve: Serve
 
 fn defaults() -> Config:
-    return Config(server="http://127.0.0.1:8080", model="", api_key=None, openai=false, max_turns=25, db=path.join(user_dir(), "agent.db"), allow=["git status", "git diff", "git log", "pwd"], accept_all=false, bash="", run_timeout_secs=120, verify=None, verify_asks=false, max_verify_attempts=3, context_limit=0, compact_at=0, repo_map=true, code_mode=true, plan=false, auto_plan=true, retrieval="auto", read_only_dirs=[], read_all=false, cloud=false, cloud_mask=[], advisor="auto", advisor_cmd=[], rc_relay="", rc_stun=[], named="", hooks=[], serve=default_serve())
+    return Config(server="http://127.0.0.1:8080", model="", api_key=None, key_env="", openai=false, max_turns=25, db=path.join(user_dir(), "agent.db"), allow=["git status", "git diff", "git log", "pwd"], accept_all=false, bash="", run_timeout_secs=120, verify=None, verify_asks=false, max_verify_attempts=3, context_limit=0, compact_at=0, repo_map=true, code_mode=true, plan=false, auto_plan=true, retrieval="auto", read_only_dirs=[], read_all=false, cloud=false, cloud_mask=[], advisor="auto", advisor_cmd=[], rc_relay="", rc_stun=[], named="", hooks=[], serve=default_serve())
 
 fn default_serve() -> Serve:
     return Serve(bin="llama-server", model="", device="", gpu_layers=99, ctx=16384, parallel=1, flash_attn=true, kv_cache="q8_0", cache_ram_mb=512, mmap=false, ctx_checkpoints=4, extra=[])
@@ -246,7 +247,8 @@ fn with_provider(old: Config, found: (json.Value, str), named: str) -> Result[Co
     let token = text_at(found.0, "bearerToken")
     cfg.api_key = Some(token)
     if token == "":
-        cfg.api_key = key_named(text_at(found.0, "apiKeyEnv"))?
+        cfg.key_env = text_at(found.0, "apiKeyEnv")
+        cfg.api_key = key_named(cfg.key_env)?
     cfg.server = base_url(text_at(found.0, "baseUrl"))
     cfg.model = found.1
     cfg.named = named
@@ -297,7 +299,8 @@ fn resolve(t: dict[str, toml.Value], providers: json.Value) -> Result[Config, st
                 Some(p) => cfg.openai = p == "openai"
                 None => pass
             if cfg.openai:
-                cfg.api_key = key_named(toml.get_str(table, "api_key_env").unwrap_or(""))?
+                cfg.key_env = toml.get_str(table, "api_key_env").unwrap_or("")
+                cfg.api_key = key_named(cfg.key_env)?
     return Ok(cfg)
 
 fn refused_keys(root: str) -> Result[list[str], str]:

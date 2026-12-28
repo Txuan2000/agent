@@ -1,4 +1,5 @@
 import config
+import git
 import stop
 import tools
 import std.bin
@@ -63,7 +64,7 @@ fn trusted_words(root: str, command: str, allow: list[str]) -> Option[list[str]]
     return None
 
 fn trusted_script(root: str, command: str, allow: list[str]) -> Option[str]:
-    return trusted_words(root, command, allow).map(fn(words): words.map(fn(w): tools.quoted(w)).join(" "))
+    return trusted_words(root, command, allow).and_then(fn(words): git.guarded(root, words).ok()).map(fn(words): words.map(fn(w): tools.quoted(w)).join(" "))
 
 fn verify_asks(cfg: config.Config, command: str) -> bool:
     return cfg.verify_asks or (cfg.verify.is_none() and (command.starts_with("npm ") or command.starts_with("npx ")))
@@ -101,6 +102,8 @@ async fn capture(cfg: config.Config, root: str, job: Launch, halt: stop.Stop) ->
     var how = process.launch()
     how.cwd = root
     how.env = job.env
+    if cfg.key_env != "":
+        how.env[cfg.key_env] = ""
     if job.input == "":
         how.stdin = process.Wiring.Nothing
     match process.start(bash(cfg), ["-c", job.command], how):
