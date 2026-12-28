@@ -1,0 +1,126 @@
+import c "console.h" as console
+import std.bin
+import std.keys
+import std.task
+import std.term
+
+enum Event:
+    Pressed(keys.Event)
+    Wheel(int)
+
+struct Keyboard:
+    kb: term.Keyboard
+    decoder: Rc[keys.Decoder]
+    ready: Rc[list[Event]]
+    partial: Rc[bool]
+    open: Rc[bool]
+
+fn most_records() -> int:
+    ensures result == 64
+    return 64
+
+@safe
+fn wait_for_input(limit_ms: int) -> bool:
+    unsafe:
+        return console.console_wait(limit_ms.to_i32()).to_int() != 0
+
+@safe
+fn set_mouse(on: bool) -> bool:
+    unsafe:
+        return console.console_mouse((1 if on else 0).to_i32()).to_int() != 0
+
+@safe
+fn records() -> Option[list[int]]:
+    var words: list[u32] = []
+    for i in range(most_records() * 5):
+        words.push(0.to_u32())
+    var count = 0
+    unsafe:
+        count = console.console_read(words.as_ptr(), most_records().to_i32()).to_int()
+    if count < 0:
+        return None
+    return Some(words.slice(0, (count if count < most_records() else most_records()) * 5).map(fn(w): w.to_int()))
+
+fn wheel_steps(buttons: int) -> int:
+    ensures result == -3 or result == 0 or result == 3
+    let delta = (buttons >> 16) & 0xFFFF
+    return -3 if delta > 0 and delta < 0x8000 else 3 if delta >= 0x8000 else 0
+
+fn key_code(r: list[int]) -> str:
+    let down = r[1] != 0
+    let (repeat, key) = (r[2] & 0xFFFF, (r[2] >> 16) & 0xFFFF)
+    let (scan, letter) = (r[3] & 0xFFFF, (r[3] >> 16) & 0xFFFF)
+    if not down and not (key == 0x12 and letter != 0):
+        return ""
+    return f"\u{1b}[{key};{scan};{letter};{1 if down else 0};{r[4]};{repeat}_"
+
+fn on(kb: term.Keyboard) -> Keyboard:
+    return Keyboard(kb=kb, decoder=rc(keys.decoder()), ready=rc([]), partial=rc(false), open=rc(true))
+
+impl Keyboard:
+    fn take(self, words: list[int]):
+        var text = ""
+        for i in range(words.len() / 5):
+            let r = words.slice(i * 5, i * 5 + 5)
+            match r[0] & 0xFFFF:
+                1 => text += key_code(r)
+                2 =>
+                    if r[4] & 4 != 0 and wheel_steps(r[2]) != 0:
+                        self.decode(text)
+                        text = ""
+                        self.ready.update(fn(v: inout list[Event]): v.push(Event.Wheel(wheel_steps(r[2]))))
+                4 =>
+                    match term.size():
+                        Some(size) => text += f"\u{1b}[8;{size.1};{size.0}t"
+                        None => pass
+                _ => pass
+        self.decode(text)
+
+    fn decode(self, text: str):
+        if text == "":
+            return
+        var decoder = self.decoder.get()
+        let found = decoder.feed(bin.from_text(text))
+        self.decoder.set(decoder)
+        self.partial.set(true)
+        self.push(found)
+
+    fn push(self, found: list[keys.Event]):
+        self.ready.update(fn(v: inout list[Event]): v.extend(found.map(fn(e): Event.Pressed(e))))
+
+    fn settle(self):
+        var decoder = self.decoder.get()
+        let found = decoder.flush()
+        self.decoder.set(decoder)
+        self.partial.set(false)
+        self.push(found)
+
+    fn next(self) -> task.Task[list[Event]]:
+        return next_events(self)
+
+    fn close(self):
+        if self.open.replace(false):
+            self.kb.close()
+
+async fn next_events(k: Keyboard) -> list[Event]:
+    while k.open.get():
+        let limit = 30 if k.partial.get() else 100
+        let usable = await task.blocking(fn(): wait_for_input(limit))
+        if not k.open.get() or not usable:
+            break
+        var words: list[int] = []
+        var more = true
+        while more:
+            match records():
+                None => return []
+                Some(got) =>
+                    words.extend(got)
+                    more = not got.is_empty() and words.len() < 100000
+        if not words.is_empty():
+            k.take(words)
+        elif k.partial.get():
+            k.settle()
+        let found = k.ready.replace([])
+        if not found.is_empty():
+            return found
+    return []

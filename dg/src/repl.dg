@@ -36,7 +36,7 @@ struct Command:
 fn builtin() -> list[Command]:
     return [
         ("/help", "", "show this help"),
-        ("/model", "[n|name]", "list the models, or switch for this session"),
+        ("/model", "[n|name]", "choose the model for this session"),
         ("/plan", "on|off|auto", "planning turn before acting (on: plan mode, as with shift+tab)"),
         ("/accept-all", "[on|off]", "run every command without asking (this session)"),
         ("/undo", "", "restore the files changed by the last task"),
@@ -240,19 +240,30 @@ async fn switch_model(r: Repl, wanted: str):
     var names = remote
     names.extend(local.map(fn(f): stem(f)))
     let current = commands.model_name(cfg)
+    var at = -1
     if wanted == "":
         if names.is_empty():
             r.s.note("no models: add providers.json next to the user config, or set [serve] model (/config user)")
             return
+        var rows: list[str] = []
+        var now = 0
         for i in range(names.len()):
             var about = "provider"
             if i >= remote.len():
                 let megabytes = fs.stat(local[i - remote.len()]).map(fn(f): f.size / 1000000).unwrap_or(0)
                 about = f"local {megabytes / 1000}.{megabytes % 1000 / 100} GB"
-            r.s.out(f"  {r.s.green("●") if names[i] == current else " "} {i + 1} {names[i]} {r.s.dim(about)}")
-        r.s.note("/model <number or name> switches")
-        return
-    let found = pick(names, wanted)
+            if names[i] == current:
+                now = i
+            rows.push(f"{names[i]} · {about}{" ✔" if names[i] == current else ""}")
+        if not r.s.tty:
+            for i in range(rows.len()):
+                r.s.out(f"  {i + 1} {rows[i]}")
+            r.s.note("/model <number or name> switches")
+            return
+        match await r.s.pick_one("Select model", "Switch models for this session.", rows, now):
+            None => return
+            Some(chosen) => at = chosen
+    let found = [at] if at >= 0 else pick(names, wanted)
     if found.len() != 1:
         r.s.failure(f"{found.len()} models match \"{wanted}\"; /model lists them")
         return

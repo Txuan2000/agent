@@ -8,6 +8,7 @@ import edit
 import eval
 import git
 import hooks
+import keyboard
 import model
 import lessons
 import outbound
@@ -1716,9 +1717,7 @@ async fn fullscreen_scrolls_and_keeps_its_place():
     assert(at > 0 and at < 300, f"{at}")
     live.out("new row")
     assert_eq((live.top.get(), live.all_rows().len()), (at, 301))
-    for i in range(3):
-        press(live, keys.Code.Up)
-    await task.sleep_ms(60)
+    live.wheel(-3)
     assert_eq(live.top.get(), at - 3)
     live.key(keys.Event.Key(keys.Code.Home, true, false, false))
     assert_eq(live.top.get(), 0)
@@ -1729,7 +1728,6 @@ async fn fullscreen_scrolls_and_keeps_its_place():
     press(live, keys.Code.Enter)
     assert_eq((await rx.recv(), live.top.get()), (terminal.Input.Line("hello"), -1))
     press(live, keys.Code.Up)
-    await task.sleep_ms(60)
     assert_eq((live.ed.get().text(), live.top.get()), ("hello", -1))
     press(live, keys.Code.Down)
     typed(live, "x")
@@ -1738,3 +1736,36 @@ async fn fullscreen_scrolls_and_keeps_its_place():
     assert(not live.full.get())
     assert_eq((terminal.moved(5, -9, 7), terminal.moved(5, 9, 7), terminal.moved(5, 1, 7), terminal.moved(0, 0, 0)), (0, 7, 6, 0))
     assert_eq(terminal.laid_out("\nabcdef\n", 4), ["", "abcd", "ef"])
+
+@test
+fn console_records_become_keys():
+    assert_eq((keyboard.wheel_steps(0x780000), keyboard.wheel_steps(0xFF880000), keyboard.wheel_steps(1)), (-3, 3, 0))
+    var decoder = keys.decoder()
+    let up = keyboard.key_code([1, 1, 0x260001, 0x48, 0x100])
+    assert_eq(decoder.feed(bin.from_text(up)), [keys.Event.Key(keys.Code.Up, false, false, false)])
+    let letter = keyboard.key_code([1, 1, 1, 0x1110000, 0])
+    assert_eq(decoder.feed(bin.from_text(letter)), [keys.Event.Key(keys.Code.Char('đ'), false, false, false)])
+    assert_eq(keyboard.key_code([1, 0, 0x260001, 0x48, 0x100]), "")
+
+@test
+async fn a_long_menu_scrolls_with_the_arrows():
+    let (tx, rx) = thread.channel[terminal.Input]()
+    var s = terminal.screen(tx, false, true)
+    s.tty = true
+    var names: list[str] = []
+    for i in range(15):
+        names.push(f"model-{i + 1}")
+    for (keys_down, wanted) in [(10, Some(11)), (0, Some(1)), (-2, None), (14, None)]:
+        let choosing = s.pick_one("Select model", "Which?", names, 1)
+        await task.sleep_ms(350)
+        for i in range(keys_down if keys_down > 0 else -keys_down):
+            press(s, keys.Code.Down if keys_down > 0 else keys.Code.Up)
+        let ask = s.asking.get().unwrap_or(terminal.asking("", [], "", ["none"], 0))
+        let shown = s.menu(ask, 80).filter(fn(l): l.contains(". "))
+        assert(shown.len() == 9 and shown.any(fn(l): l.contains("❯") and l.contains(f"{ask.at + 1}. ")), shown.join("|"))
+        press(s, keys.Code.Enter)
+        assert_eq(await choosing, wanted)
+    let leaving = s.pick_one("Select model", "Which?", names, 1)
+    await task.sleep_ms(350)
+    press(s, keys.Code.Esc)
+    assert_eq(await leaving, None)
