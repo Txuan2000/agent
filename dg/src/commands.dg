@@ -112,6 +112,8 @@ fn changed_files(undo: store.Undo) -> str:
     var out = terminal.printable(undo.task.split("\n")[0]) + "\n"
     for (file, before) in undo.files:
         out += "  " + ("restore " if before.is_some() else "delete ") + terminal.printable(file) + "\n"
+    for (file, _) in undo.binaries:
+        out += "  restore " + terminal.printable(file) + "\n"
     return out
 
 fn last_change(cfg: config.Config, root: str) -> Result[store.Undo, str]:

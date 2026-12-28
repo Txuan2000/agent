@@ -3,6 +3,7 @@ import agent
 import commands
 import config
 import context
+import delegate
 import edit
 import eval
 import git
@@ -1030,7 +1031,7 @@ fn links_do_not_lead_out_of_the_project():
     cfg.read_only_dirs = ["../p-other"]
     assert(tools.resolve_read(cfg, root, path.join(root, "out/x.txt")).is_ok())
     assert(tools.resolve(root, "out/x.txt").is_err())
-    let kept = store.Undo(task="t", files=[(path.join(root, "out/x.txt").replace("/", "\\"), Some("changed"))])
+    let kept = store.Undo(task="t", files=[(path.join(root, "out/x.txt").replace("/", "\\"), Some("changed"))], binaries=[])
     assert(store.restore(root, kept).is_err())
     assert_eq(fs.read_text(path.join(root, "../p-other/x.txt")).unwrap_or(""), "data\n")
     let agent_dir = process.run("cmd", ["/c", "mklink", "/J", path.join(root, ".agent").replace("/", "\\"), path.join(path.parent(root), "p-other").replace("/", "\\")])
@@ -1297,3 +1298,125 @@ async fn hooks_around_tools():
     let stopping = stop_later(firing, 200)
     assert(not (await stopped.act(tools.Call.Run("touch late.txt"))).ok and not fs.exists(path.join(root, "late.txt")))
     stopped.log.db.close()
+
+@test
+fn other_agents_are_understood():
+    let claude = fn(line: str): delegate.steps("claude", line)
+    assert_eq(claude("{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}"), [delegate.Step.Session("s1")])
+    assert_eq(claude("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"tool_use\",\"name\":\"Edit\",\"input\":{\"file_path\":\"C:\\\\p\\\\a.py\"}},{\"type\":\"tool_use\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}"), [delegate.Step.Said("hi"), delegate.Step.Did("Edit", "path", "C:\\p\\a.py"), delegate.Step.Did("Bash", "command", "ls")])
+    assert_eq(claude("{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"permission_denials\":[{}]}"), [delegate.Step.Refused(1), delegate.Step.Ended(true, "ok")])
+    assert_eq(claude("{\"type\":\"result\",\"is_error\":true,\"subtype\":\"error_max_turns\"}"), [delegate.Step.Ended(false, "error_max_turns")])
+    assert(claude("not json").is_empty() and claude("[1]").is_empty() and claude("{\"type\":\"user\"}").is_empty())
+    let codex = fn(line: str): delegate.steps("codex", line)
+    assert_eq(codex("{\"type\":\"thread.started\",\"thread_id\":\"t\"}"), [delegate.Step.Session("t")])
+    assert_eq(codex("{\"type\":\"item.started\",\"item\":{\"type\":\"command_execution\",\"command\":\"\\\"C:\\\\powershell.exe\\\" -Command 'Get-Content a.py'\"}}"), [delegate.Step.Did("Run", "command", "Get-Content a.py")])
+    assert_eq(codex("{\"type\":\"item.started\",\"item\":{\"type\":\"file_change\",\"changes\":[{\"path\":\"a\"},{\"path\":\"b\"}]}}").len(), 2)
+    assert_eq(codex("{\"type\":\"turn.failed\",\"error\":{\"message\":\"no quota\"}}"), [delegate.Step.Ended(false, "no quota")])
+    assert_eq(delegate.steps("copilot", "{\"type\":\"result\",\"sessionId\":\"c\",\"exitCode\":1}"), [delegate.Step.Session("c"), delegate.Step.Ended(false, "")])
+    assert_eq(delegate.steps("copilot", "{\"type\":\"tool.execution_start\",\"data\":{\"toolName\":\"glob\",\"arguments\":{\"pattern\":\"*.py\"}}}"), [delegate.Step.Did("Glob", "command", "*.py")])
+    assert_eq(delegate.steps("antigravity", "{\"event\":\"step_update\",\"step_update\":{\"state\":\"ACTIVE\",\"step_type\":\"tool\",\"tool_name\":\"edit_file\",\"tool_info\":{\"parameters\":{\"Path\":\"a.py\"}}}}"), [delegate.Step.Did("Edit_file", "path", "a.py")])
+    assert_eq(delegate.steps("antigravity", "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"bad\"}}"), [delegate.Step.Ended(false, "bad")])
+    assert_eq((delegate.short_path("D:\\p", "d:/p/src/a.py"), delegate.short_path("D:/p", "D:/pq/a.py"), delegate.short_path("D:/p", ".\\a.py")), ("src/a.py", "D:/pq/a.py", "a.py"))
+    for w in delegate.workers():
+        let fresh = delegate.arguments(w, "", "-x do it")
+        let again = delegate.arguments(w, "id-1", "-x do it")
+        assert(not fresh.contains("id-1") and again.contains("id-1") and fresh.contains("-x do it") != w.task_on_stdin, w.name)
+        assert(not fresh.any(fn(a): a.contains("danger") or a.contains("allow-all") or a.contains("yolo") or a.contains("bypass")), w.name)
+
+fn pretender(root: str, script: str) -> delegate.Worker:
+    assert(fs.write_text(path.join(root, "../pretend.sh"), script).is_ok())
+    return delegate.Worker(name="claude", label="Pretender", command=["sh", "../pretend.sh"], resume=["--resume"], task_on_stdin=true)
+
+@test
+async fn another_agent_works_on_a_copy():
+    let root = fixture("test-delegate")
+    var cfg = test_config("", "build/test-delegate/agent.db", 1)
+    let write = fn(name: str, text: str): assert(fs.create_dir_all(path.parent(path.join(root, name))).is_ok() and fs.write_text(path.join(root, name), text).is_ok())
+    write("crlf.txt", "one\r\ntwo\r\n")
+    write("gone.txt", "bye\n")
+    write("tiếng việt.txt", "cũ\n")
+    write("same.txt", "same\n")
+    write("raced.txt", "first\n")
+    write("refused.txt", "keep\n")
+    write(".env", "KEY=1\n")
+    write(".claude/settings.json", "{}")
+    write("sub/.mcp.json", "{}")
+    write(".github/hooks/a.json", "{}")
+    write(".github/copilot-instructions.md", "hi\n")
+    write(".gitignore", "ignored/\n")
+    write("ignored/old.txt", "old\n")
+    assert(fs.write_bytes(path.join(root, "pic.bin"), bin.from_text("a\0b")).is_ok())
+    let place = root
+    let copy = delegate.open_copy(place)
+    let (first, second, third) = (copy, copy, copy)
+    let written = await delegate.refresh(first, stop.fresh())
+    assert(written.unwrap_or(0) > 7 and await delegate.refresh(second, stop.fresh()) == Ok(0))
+    let inside = fn(name: str): path.join(copy.dir, name)
+    for name in [".env", ".claude/settings.json", "sub/.mcp.json", ".github/hooks/a.json", "ignored/old.txt"]:
+        assert(not fs.exists(inside(name)), name)
+    assert(fs.exists(inside(".github/copilot-instructions.md")) and fs.exists(inside("src/a.rs")))
+    let seen: Rc[list[json.Value]] = rc([])
+    let screen = recorder(seen, false)
+    let worker = pretender(copy.dir, """head -c 300000 /dev/zero | tr '\\0' x >&2
+read task
+printf 'one\\r\\nTHREE\\r\\n' > crlf.txt
+rm gone.txt; touch same.txt
+echo "$task $1 $2" > "tiếng việt.txt"
+mkdir -p new ignored .claude; echo made > new/file.txt; echo no > ignored/a.txt; printf 'c\\0d' > pic.bin; echo KEY=2 > .env; echo x > .claude/settings.json
+echo second > raced.txt; echo lost > refused.txt
+echo '{"type":"system","subtype":"init","session_id":"s9"}'
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"looking"},{"type":"tool_use","name":"Edit","input":{"file_path":"crlf.txt"}}]}}'
+echo '{"type":"result","is_error":false,"result":"all done"}'
+sleep 30
+""")
+    let (one, here, show) = (cfg, copy.dir, screen.show)
+    let began = time.now_ms()
+    let report = (await delegate.run(one, here, worker, "s1", "đổi file", show, stop.fresh())).unwrap_or(delegate.Report(session="", summary="", refused=0))
+    assert_eq((report.session, report.summary, kinds(seen)), ("s9", "all done", "says tool_call"))
+    assert(time.now_ms() - began < 15000)
+    assert_eq((fs.read_text(path.join(root, "crlf.txt")), fs.read_text(path.join(root, ".env"))), (Ok("one\r\ntwo\r\n"), Ok("KEY=1\n")))
+    let found = delegate.changes(copy).unwrap_or(delegate.Changes(found=[], left_out=[]))
+    assert_eq(found.found.map(fn(c): c.name), ["crlf.txt", "new/file.txt", "pic.bin", "raced.txt", "refused.txt", "tiếng việt.txt", "gone.txt"])
+    assert_eq(found.left_out, [".claude/settings.json", ".env"])
+    write("raced.txt", "the user was here\n")
+    cfg.hooks = [hook("PreToolUse", "Edit", "grep -q refused.txt && { echo hands off >&2; exit 2; }; exit 0")]
+    let job = job_for(cfg, root, "t")
+    var refused: list[str] = []
+    for change in found.found:
+        let (task_of, source, now) = (job, third, change)
+        match await delegate.apply(task_of, source, now):
+            Ok(_) => pass
+            Err(e) => refused.push(f"{change.name}: {e}")
+    job.log.db.close()
+    assert_eq(refused, ["raced.txt: the file in the project changed in the meantime", "refused.txt: blocked by a hook: hands off"])
+    let text = fn(name: str): fs.read_text(path.join(root, name)).unwrap_or("?")
+    assert_eq((text("crlf.txt"), text("tiếng việt.txt"), text("new/file.txt"), text("gone.txt"), text("raced.txt"), text("refused.txt")), ("one\r\nTHREE\r\n", "đổi file --resume s1\n", "made\n", "?", "the user was here\n", "keep\n"))
+    assert(fs.read_bytes(path.join(root, "pic.bin")) == Ok(bin.from_text("c\0d")) and text(".env") == "KEY=1\n")
+    assert_eq(undone(cfg, root), Ok(()))
+    assert_eq((text("crlf.txt"), text("tiếng việt.txt"), text("new/file.txt"), text("gone.txt")), ("one\r\ntwo\r\n", "cũ\n", "?", "bye\n"))
+    assert(fs.read_bytes(path.join(root, "pic.bin")) == Ok(bin.from_text("a\0b")))
+    let again = copy
+    assert(await delegate.refresh(again, stop.fresh()) != Ok(0) and not fs.exists(inside(".env")) and not fs.exists(inside("new/file.txt")))
+    assert_eq(fs.read_text(inside("refused.txt")), Ok("keep\n"))
+
+    let silent = pretender(copy.dir, "echo no login >&2; exit 3\n")
+    let (three, there) = (cfg, copy.dir)
+    let failed = error_of(await delegate.run(three, there, silent, "", "x", fn(_: json.Value): (), stop.fresh()))
+    assert(failed.contains("exit code 3") and failed.contains("no login"), failed)
+    let slow = pretender(copy.dir, "sleep 30\n")
+    let halt = stop.fresh()
+    let firing = halt
+    let stopping = stop_later(firing, 300)
+    let (four, spot) = (cfg, copy.dir)
+    assert_eq(error_of(await delegate.run(four, spot, slow, "", "x", fn(_: json.Value): (), halt)), "cancelled")
+    let dir = copy.dir
+    await delegate.clean(cfg, Some(copy))
+    assert(not fs.exists(path.parent(dir)))
+    assert_eq(delegate.without_dir("D:\\w\\p", "see [a](file:///D:/w/p/a.py#L2), D:\\w\\p\\b.py and [c](/D:/w/p/c.py)"), "see [a](a.py#L2), b.py and [c](c.py)")
+
+@test
+fn names_in_vietnamese_are_plain():
+    for name in ["tiếng việt.txt", "đ.txt", "aađ", "comđ", "com10", "común"]:
+        assert(not tools.is_reserved_name(name) and tools.is_plain_name(name), name)
+    for name in ["COM1", "lpt9.txt", "com¹", "nul.txt"]:
+        assert(tools.is_reserved_name(name), name)

@@ -131,7 +131,7 @@ fn is_reserved_name(name: str) -> bool:
     let stem = name.to_lower().split(".")[0].trim()
     if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem):
         return true
-    return stem.len() > 3 and ["com", "lpt"].contains(stem.slice(0, 3)) and ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "¹", "²", "³"].contains(stem.slice(3, stem.len()))
+    return ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "¹", "²", "³"].any(fn(n): stem == "com" + n or stem == "lpt" + n)
 
 fn is_plain_name(name: str) -> bool:
     if name == "" or name == "." or name == ".." or name.ends_with(".") or name.ends_with(" ") or is_reserved_name(name):

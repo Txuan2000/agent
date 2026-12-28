@@ -1,0 +1,390 @@
+import advisor
+import agent
+import config
+import shell
+import stop
+import store
+import tools
+import ui
+import std.bin
+import std.crypto
+import std.diff
+import std.fs
+import std.ignore
+import std.json
+import std.path
+import std.process
+import std.task
+import std.time
+
+struct Worker:
+    name: str
+    label: str
+    command: list[str]
+    resume: list[str]
+    task_on_stdin: bool
+
+enum Step:
+    Session(str)
+    Said(str)
+    Did(str, str, str)
+    Refused(int)
+    Ended(bool, str)
+
+struct Report:
+    session: str
+    summary: str
+    refused: int
+
+struct Copy:
+    dir: str
+    root: str
+    files: Rc[dict[str, str]]
+
+struct Change:
+    name: str
+    file: str
+    before: Option[list[u8]]
+    after: Option[list[u8]]
+
+struct Changes:
+    found: list[Change]
+    left_out: list[str]
+
+fn workers() -> list[Worker]:
+    return [
+        Worker(name="claude", label="Claude Code", command=["claude", "-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"], resume=["--resume"], task_on_stdin=true),
+        Worker(name="codex", label="Codex", command=["codex", "exec", "--json", "--skip-git-repo-check", "-s", "workspace-write"], resume=["resume"], task_on_stdin=true),
+        Worker(name="copilot", label="GitHub Copilot", command=["copilot", "--output-format", "json", "--no-ask-user", "--allow-tool=write"], resume=["--resume"], task_on_stdin=false),
+        Worker(name="antigravity", label="Antigravity", command=["agy", "--mode", "accept-edits", "--output-format", "stream-json"], resume=["--conversation"], task_on_stdin=false),
+    ]
+
+fn worker(name: str) -> Option[Worker]:
+    let found = workers().filter(fn(w): w.name == name)
+    return Some(found[0]) if not found.is_empty() else None
+
+fn installed(w: Worker) -> bool:
+    return advisor.on_path(w.command[0])
+
+fn arguments(w: Worker, session: str, task: str) -> list[str]:
+    var out = w.command
+    if session != "":
+        out.extend(w.resume)
+        out.push(session)
+    if w.name == "codex":
+        out.push("-")
+    if not w.task_on_stdin:
+        out.push("-p")
+        out.push(task)
+    return out
+
+fn object_at(v: json.Value, key: str) -> json.Value:
+    return json.get(v, key).unwrap_or(json.Value.Null)
+
+fn first_text(v: json.Value, keys: list[str]) -> str:
+    for key in keys:
+        let found = ui.text_at(v, key)
+        if found != "":
+            return found
+    return ""
+
+fn titled(name: str) -> str:
+    if name == "":
+        return ""
+    let first = f"{name.chars()[0]}"
+    return first.to_upper() + name.slice(first.len(), name.len())
+
+fn tool_step(name: str, input: json.Value) -> Step:
+    let file = first_text(input, ["file_path", "path", "Path", "notebook_path"])
+    if file != "":
+        return Did(titled(name), "path", file)
+    return Did(titled(name), "command", first_text(input, ["command", "CommandLine", "pattern", "Query", "query", "url", "description"]))
+
+fn plain_command(line: str) -> str:
+    let parts = line.split(" -Command ")
+    if parts.len() < 2:
+        return line
+    let inner = parts.slice(1, parts.len()).join(" -Command ").trim()
+    for q in ["'", "\""]:
+        if inner.len() >= 2 and inner.starts_with(q) and inner.ends_with(q):
+            return inner.slice(1, inner.len() - 1)
+    return inner
+
+fn from_claude(e: json.Value) -> list[Step]:
+    var out: list[Step] = []
+    match ui.text_at(e, "type"):
+        "system" =>
+            if ui.text_at(e, "subtype") == "init":
+                out.push(Session(ui.text_at(e, "session_id")))
+        "assistant" =>
+            for part in config.items_at(object_at(e, "message"), "content"):
+                match ui.text_at(part, "type"):
+                    "text" => out.push(Said(ui.text_at(part, "text")))
+                    "tool_use" => out.push(tool_step(ui.text_at(part, "name"), object_at(part, "input")))
+                    _ => pass
+        "result" =>
+            let refused = config.items_at(e, "permission_denials").len()
+            if refused > 0:
+                out.push(Refused(refused))
+            out.push(Ended(not ui.bool_at(e, "is_error"), first_text(e, ["result", "subtype"])))
+        _ => pass
+    return out
+
+fn from_codex(e: json.Value) -> list[Step]:
+    let item = object_at(e, "item")
+    let kind = ui.text_at(item, "type")
+    match ui.text_at(e, "type"):
+        "thread.started" => return [Session(ui.text_at(e, "thread_id"))]
+        "item.started" =>
+            if kind == "command_execution":
+                return [Did("Run", "command", plain_command(ui.text_at(item, "command")))]
+            if kind == "file_change":
+                return config.items_at(item, "changes").map(fn(c): Did("Edit", "path", ui.text_at(c, "path")))
+            if kind == "mcp_tool_call":
+                return [Did(titled(ui.text_at(item, "tool")), "command", ui.text_at(item, "server"))]
+            if kind == "web_search":
+                return [Did("Search", "command", ui.text_at(item, "query"))]
+        "item.completed" =>
+            if kind == "agent_message":
+                return [Said(ui.text_at(item, "text"))]
+        "turn.completed" => return [Ended(true, "")]
+        "turn.failed" => return [Ended(false, ui.text_at(object_at(e, "error"), "message"))]
+        _ => pass
+    return []
+
+fn from_copilot(e: json.Value) -> list[Step]:
+    let data = object_at(e, "data")
+    match ui.text_at(e, "type"):
+        "session.start" => return [Session(ui.text_at(data, "sessionId"))]
+        "assistant.message" => return [Said(ui.text_at(data, "content"))]
+        "tool.execution_start" => return [tool_step(ui.text_at(data, "toolName"), object_at(data, "arguments"))]
+        "result" => return [Session(ui.text_at(e, "sessionId")), Ended(ui.int_at(e, "exitCode") == 0, "")]
+        _ => return []
+
+fn from_antigravity(e: json.Value) -> list[Step]:
+    match ui.text_at(e, "event"):
+        "init" => return [Session(ui.text_at(e, "conversation_id"))]
+        "step_update" =>
+            let step = object_at(e, "step_update")
+            let info = object_at(step, "tool_info")
+            if ui.text_at(step, "step_type") == "tool" and ui.text_at(step, "state") == "ACTIVE":
+                return [tool_step(ui.text_at(step, "tool_name"), object_at(info, "parameters"))]
+            return []
+        "result" =>
+            let result = object_at(e, "result")
+            return [Ended(ui.text_at(result, "status") == "SUCCESS", first_text(result, ["response", "error", "status"]))]
+        _ => return []
+
+fn steps(name: str, line: str) -> list[Step]:
+    match json.parse(line):
+        Err(_) => return []
+        Ok(e) =>
+            match name:
+                "claude" => return from_claude(e)
+                "codex" => return from_codex(e)
+                "copilot" => return from_copilot(e)
+                _ => return from_antigravity(e)
+
+fn short_path(root: str, file: str) -> str:
+    let full = titled(tools.slashes(file))
+    let base = titled(tools.slashes(root))
+    return full.strip_prefix(base.strip_suffix("/").unwrap_or(base) + "/").unwrap_or(tools.slashes(file).strip_prefix("./").unwrap_or(tools.slashes(file)))
+
+fn without_dir(dir: str, text: str) -> str:
+    let base = tools.slashes(dir)
+    return text.replace(f"file:///{base}/", "").replace(f"/{base}/", "").replace(f"{base}/", "").replace(base.replace("/", "\\") + "\\", "")
+
+async fn run(cfg: config.Config, root: str, w: Worker, session: str, task: str, show: owned fn(json.Value), halt: stop.Stop) -> Result[Report, str]:
+    if halt.is_hit():
+        return Err("cancelled")
+    var how = process.launch()
+    how.cwd = root
+    how.env = {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+    if not w.task_on_stdin:
+        how.stdin = process.Wiring.Nothing
+    var args = ["-c", "exec \"$@\"", "delegate"]
+    args.extend(arguments(w, session, task))
+    match process.start(shell.bash(cfg), args, how):
+        Err(_) => return Err(f"cannot start {w.command[0]}")
+        Ok(child) =>
+            halt.on_fire(fn(): child.kill())
+            let complained = shell.drain(child.err)
+            if w.task_on_stdin:
+                let reader = child
+                let feeding = shell.feed(reader, task + "\n")
+            var report = Report(session=session, summary="", refused=0)
+            var ended: Option[bool] = None
+            while ended.is_none():
+                match await child.out.read_line():
+                    None => break
+                    Some(line) =>
+                        for step in steps(w.name, line):
+                            match step:
+                                Session(id) => report.session = id if id != "" else report.session
+                                Refused(n) => report.refused = n
+                                Said(text) =>
+                                    if text.trim() != "":
+                                        if report.summary != "":
+                                            show(ui.event("says", [("text", ui.text(report.summary))]))
+                                        report.summary = without_dir(root, text.trim())
+                                Did(name, key, value) =>
+                                    if report.summary != "":
+                                        show(ui.event("says", [("text", ui.text(report.summary))]))
+                                        report.summary = ""
+                                    let shown = short_path(root, value) if key == "path" else value
+                                    show(ui.event("tool_call", [("call", json.obj([("tool", ui.text(name)), ("args", json.obj([(key, ui.text(shown))]))]))]))
+                                Ended(ok, text) =>
+                                    ended = Some(ok)
+                                    if text.trim() != "":
+                                        report.summary = without_dir(root, text.trim())
+            let code = await child.wait_timeout(5000)
+            child.kill()
+            let leftover = child
+            let closing = shell.close_later(leftover)
+            let err = await complained
+            child.close()
+            halt.done()
+            if halt.is_hit():
+                return Err("cancelled")
+            match ended:
+                Some(true) => return Ok(report)
+                Some(false) => return Err(f"{w.label}: {tools.clip(report.summary, 2000)}")
+                None => return Err(f"{w.label} stopped without a result{f" (exit code {code.unwrap_or(0)})" if code.is_some() else ""}: {tools.clip(err.trim(), 2000)}")
+
+fn most_files() -> int:
+    return 20000
+
+fn fits(files: int, size: int) -> bool:
+    ensures result == (files <= 20000 and size <= 1000000000)
+    return files <= 20000 and size <= 1000000000
+
+fn stays_out(rel: str) -> bool:
+    let parts = tools.slashes(rel).to_lower().split("/")
+    if tools.is_denied(rel) or parts.any(fn(p): [".claude", ".codex", ".gemini", ".agents", ".agent", ".antigravity", ".copilot", ".cursor", ".vscode", ".mcp.json"].contains(p)):
+        return true
+    return parts.len() > 2 and parts[0] == ".github" and ["hooks", "copilot"].contains(parts[1])
+
+fn listed(dir: str) -> Result[list[str], str]:
+    var options = ignore.options()
+    options.hidden = true
+    options.overrides = ["!.git"]
+    options.limit = most_files() + 1
+    return Ok(ignore.walk(dir, options)?.map(fn(f): tools.slashes(f.rel)))
+
+fn print_of(data: list[u8]) -> str:
+    return crypto.hex(crypto.sha256(data))
+
+fn print_on_disk(file: str) -> str:
+    return fs.read_bytes(file).map(fn(data): print_of(data)).unwrap_or("")
+
+fn open_copy(root: str) -> Copy:
+    let dir = path.join(path.join(config.user_dir(), f"work-{time.unix_ms()}"), path.file_name(root))
+    return Copy(dir=dir, root=root, files=rc({}))
+
+async fn refresh(c: Copy, halt: stop.Stop) -> Result[int, str]:
+    let names = listed(c.root)?.filter(fn(n): not stays_out(n))
+    var size = 0
+    for name in names:
+        size += fs.stat(path.join(c.root, name)).map(fn(f): f.size).unwrap_or(0)
+    if not fits(names.len(), size):
+        return Err(f"the project is too big to copy (more than {most_files()} files or 1 GB): add what is not source code to .gitignore")
+    var files: dict[str, str] = {}
+    var written = 0
+    var seen = 0
+    fs.create_dir_all(c.dir).map_err(fn(e): config.error_text(e))?
+    for name in names:
+        let (from, to) = (path.join(c.root, name), path.join(c.dir, name))
+        if not fs.exists(from):
+            continue
+        let data = fs.read_bytes(from).map_err(fn(e): config.error_text(e))?
+        files[name] = print_of(data)
+        if print_on_disk(to) != files[name]:
+            fs.create_dir_all(path.parent(to)).map_err(fn(e): config.error_text(e))?
+            fs.write_bytes(to, data).map_err(fn(e): config.error_text(e))?
+            written += 1
+        seen += 1
+        if seen % 20 == 0:
+            await task.sleep_ms(1)
+            if halt.is_hit():
+                return Err("cancelled")
+    for name in listed(c.dir)?:
+        if not files.contains(name):
+            fs.remove(path.join(c.dir, name)).map_err(fn(e): config.error_text(e))?
+    c.files.set(files)
+    return Ok(written)
+
+fn changes(c: Copy) -> Result[Changes, str]:
+    let files = c.files.get()
+    var out = Changes(found=[], left_out=[])
+    for name in listed(c.dir)?:
+        let copied = path.join(c.dir, name)
+        if files.contains(name) and print_on_disk(copied) == files[name]:
+            continue
+        let file = tools.resolve(c.root, name).unwrap_or("")
+        if file == "" or stays_out(name) or (not files.contains(name) and fs.exists(file)):
+            out.left_out.push(name)
+            continue
+        let after = fs.read_bytes(copied).map_err(fn(e): config.error_text(e))?
+        out.found.push(Change(name=name, file=file, before=fs.read_bytes(file).ok(), after=Some(after)))
+    for name in files:
+        if not fs.exists(path.join(c.dir, name)):
+            let file = path.join(c.root, name)
+            if fs.exists(file):
+                out.found.push(Change(name=name, file=tools.resolve(c.root, name)?, before=fs.read_bytes(file).ok(), after=None))
+    return Ok(out)
+
+fn is_current(c: Copy, change: Change) -> bool:
+    let files = c.files.get()
+    if tools.resolve(c.root, change.name) != Ok(change.file):
+        return false
+    if not files.contains(change.name):
+        return not fs.exists(change.file)
+    return print_on_disk(change.file) == files[change.name]
+
+fn write(change: Change) -> Result[(), str]:
+    match change.after:
+        None => return fs.remove(change.file).map_err(fn(e): config.error_text(e))
+        Some(data) =>
+            fs.create_dir_all(path.parent(change.file)).map_err(fn(e): config.error_text(e))?
+            return fs.write_bytes(change.file, data).map_err(fn(e): config.error_text(e))
+
+fn text_of(data: Option[list[u8]]) -> Option[str]:
+    match data:
+        None => return Some("")
+        Some(bytes) => return bin.to_text(bytes, 0, bytes.len()).and_then(fn(t): None if t.contains("\0") else Some(t))
+
+fn patch_of(change: Change) -> str:
+    match (text_of(change.before), text_of(change.after)):
+        (Some(old), Some(new)) => return diff.unified(old, new, change.name, change.name, 2)
+        _ => return ""
+
+fn hook_call(change: Change) -> (str, json.Value):
+    let file = ui.text(tools.slashes(change.file))
+    if change.after.is_none():
+        return ("Bash", json.obj([("command", ui.text(f"rm '{change.name}'"))]))
+    let new = ui.text(text_of(change.after).unwrap_or("(binary)"))
+    if change.before.is_none():
+        return ("Write", json.obj([("file_path", file), ("content", new)]))
+    return ("Edit", json.obj([("file_path", file), ("old_string", ui.text(text_of(change.before).unwrap_or("(binary)"))), ("new_string", new)]))
+
+async fn apply(job: agent.Job, c: Copy, change: Change) -> Result[(), str]:
+    let (tool, input) = hook_call(change)
+    let checked = await job.hook("PreToolUse", tool, [("tool_input", input)])
+    if checked.blocked:
+        return Err(f"blocked by a hook: {checked.reason}")
+    let patch = patch_of(change)
+    let ask = job.screen.edit
+    if not await ask(change.name, patch if patch != "" else "(binary file)"):
+        return Err("you refused it")
+    if not is_current(c, change):
+        return Err("the file in the project changed in the meantime")
+    store.snapshot_bytes(job.log.db, job.log.session, change.file, change.before)?
+    write(change)?
+    job.emit("edited", [("path", ui.text(change.name)), ("diff", ui.text(patch)), ("before", json.Value.Null if change.before.is_none() else ui.text(text_of(change.before).unwrap_or("")))])
+    let after = await job.hook("PostToolUse", tool, [("tool_input", input), ("tool_response", json.obj([("output", ui.text("done"))]))])
+    return Ok(())
+
+async fn clean(cfg: config.Config, c: Option[Copy]):
+    let dir = c.map(fn(x): tools.slashes(path.parent(x.dir))).unwrap_or("")
+    let env = {"WORK": dir, "HOME_OF_WORK": tools.slashes(config.user_dir())}
+    let gone = await shell.capture(cfg, config.user_dir(), shell.Launch(command="[ -n \"$WORK\" ] && rm -rf -- \"$WORK\"; find \"$HOME_OF_WORK\" -maxdepth 1 -name 'work-*' -mmin +2880 -exec rm -rf -- {} +", input="", env=env, limit_ms=60000), stop.fresh())

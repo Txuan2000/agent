@@ -234,6 +234,7 @@ function onApp(text) {
     case "lessons": step(`${(e.lessons || []).length} bài học áp dụng`, ""); break;
     case "retrieved": step(`tìm file: ${(e.files || []).join(", ")}`, ""); break;
     case "tool_call": step(callLabel(e.call), ""); break;
+    case "says": step(e.text, ""); break;
     case "hook": step(`hook ${e.event} ${e.blocked ? "yêu cầu" : "lỗi"}`, `<pre>${esc(e.command + "\n" + e.text)}</pre>`, !e.blocked); break;
     case "denied": step("bị từ chối: " + callLabel(e.call), "", true); break;
     case "tool_result": if (turn) { const last = turn.body.lastElementChild; if (last) { last.classList.toggle("err", !!e.is_error); last.insertAdjacentHTML("beforeend", `<details class="inner"><summary>${e.is_error ? "lỗi" : "kết quả"}</summary><pre>${esc(e.text)}</pre></details>`); } } break;
