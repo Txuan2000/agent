@@ -1,0 +1,25 @@
+import relay
+import std.fs
+import std.http
+import std.io
+import std.os
+import std.path
+
+async fn main():
+    match relay.load():
+        Err(e) =>
+            io.eprint(f"agent-relay: {e}")
+            os.exit(1)
+        Ok(settings) =>
+            if not fs.exists(path.join(settings.web, "index.html")):
+                io.eprint(f"agent-relay: {settings.web}/index.html not found: start it next to the web folder, or set server.web")
+                os.exit(1)
+            match http.bind(settings.addr, http.options()):
+                Err(e) =>
+                    io.eprint(f"agent-relay: cannot listen on {settings.addr}: {e.text()}")
+                    os.exit(1)
+                Ok(server) =>
+                    print(f"agent-relay listening on http://{server.local_addr()}")
+                    io.flush()
+                    let ended = await server.run(relay.app(settings))
+                    io.eprint(f"agent-relay: {ended.text()}")

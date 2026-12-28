@@ -1,0 +1,239 @@
+import config
+import stop
+import tools
+import std.bin
+import std.fetch
+import std.json
+import std.task
+import std.thread
+import std.time
+
+struct Message:
+    role: str
+    content: str
+
+struct Style:
+    schema: Option[json.Value]
+    thinking: bool
+    max_tokens: float
+    temperature: float
+    top_p: float
+
+struct Timings:
+    prompt_n: int
+    cache_n: int
+    predicted_n: int
+    prompt_ms: float
+    predicted_ms: float
+
+struct Part:
+    text: str
+    reasoning: str
+    timings: Option[Timings]
+
+struct Reply:
+    text: str
+    timings: Timings
+
+struct Watcher:
+    text: fn(str)
+    reasoning: fn(str)
+
+impl Timings:
+    fn tokens(self) -> int:
+        return self.prompt_n + self.cache_n + self.predicted_n
+
+    fn to_json(self) -> json.Value:
+        return json.obj([("prompt_n", json.Value.Num(self.prompt_n.to_float())), ("cache_n", json.Value.Num(self.cache_n.to_float())), ("prompt_ms", json.Value.Num(self.prompt_ms)), ("predicted_n", json.Value.Num(self.predicted_n.to_float())), ("predicted_ms", json.Value.Num(self.predicted_ms))])
+
+fn no_timings() -> Timings:
+    return Timings(prompt_n=0, cache_n=0, predicted_n=0, prompt_ms=0.0, predicted_ms=0.0)
+
+fn acting(code_mode: bool) -> Style:
+    return Style(schema=Some(tools.schema(code_mode)), thinking=false, max_tokens=1536.0, temperature=0.7, top_p=0.8)
+
+fn planning() -> Style:
+    return Style(schema=None, thinking=true, max_tokens=2048.0, temperature=0.6, top_p=0.95)
+
+fn summarizing() -> Style:
+    return Style(schema=None, thinking=false, max_tokens=600.0, temperature=0.3, top_p=0.8)
+
+fn choosing_words() -> Style:
+    match json.parse("""{"type":"object","properties":{"keywords":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":8}},"required":["keywords"]}"""):
+        Ok(schema) => return Style(schema=Some(schema), thinking=false, max_tokens=120.0, temperature=0.2, top_p=0.8)
+        Err(e) => panic(json.describe(e))
+
+fn request_body(cfg: config.Config, msgs: list[Message], style: Style) -> str:
+    var body: dict[str, json.Value] = {}
+    body["messages"] = json.Value.Arr(msgs.map(fn(m): json.obj([("role", json.Value.Str(m.role)), ("content", json.Value.Str(m.content))])))
+    body["stream"] = json.Value.Bool(true)
+    body["max_tokens"] = json.Value.Num(style.max_tokens)
+    body["temperature"] = json.Value.Num(style.temperature)
+    body["top_p"] = json.Value.Num(style.top_p)
+    if cfg.openai:
+        body["model"] = json.Value.Str(cfg.model)
+        body["stream_options"] = json.obj([("include_usage", json.Value.Bool(true))])
+    else:
+        body["cache_prompt"] = json.Value.Bool(true)
+        body["top_k"] = json.Value.Num(20.0)
+        body["chat_template_kwargs"] = json.obj([("enable_thinking", json.Value.Bool(style.thinking))])
+    match style.schema:
+        Some(schema) =>
+            let named = json.obj([("name", json.Value.Str("tool_call")), ("schema", schema)])
+            body["response_format"] = json.obj([("type", json.Value.Str("json_schema")), ("json_schema", named)])
+        None => pass
+    return json.to_str(json.Value.Obj(body))
+
+async fn open(cfg: config.Config, msgs: list[Message], style: Style) -> Result[fetch.Stream, str]:
+    var r = fetch.request("POST", cfg.server + "/v1/chat/completions")
+    r.headers.push(("Content-Type", "application/json"))
+    match cfg.api_key:
+        Some(key) => r.headers.push(("Authorization", f"Bearer {key}"))
+        None => pass
+    r.body = bin.from_text(request_body(cfg, msgs, style))
+    r.timeout_ms = 600000
+    r.max_redirects = 0
+    match await fetch.stream(r):
+        Err(e) => return Err(f"cannot reach the model server {cfg.server}: {e.text()}")
+        Ok(s) =>
+            if s.status == 200:
+                return Ok(s)
+            let detail = bin.lossy_text((await s.rest()).unwrap_or([]))
+            s.close()
+            return Err(f"model server returned {s.status}: {detail}")
+
+fn count_at(v: json.Value, name: str) -> int:
+    return tools.whole_line(json.get(v, name).and_then(fn(n): json.as_num(n)).unwrap_or(0.0))
+
+fn number_at(v: json.Value, name: str) -> float:
+    return json.get(v, name).and_then(fn(n): json.as_num(n)).unwrap_or(0.0)
+
+fn timings_in(v: json.Value) -> Option[Timings]:
+    match json.get(v, "timings"):
+        None => pass
+        Some(t) => return Some(Timings(prompt_n=count_at(t, "prompt_n"), cache_n=count_at(t, "cache_n"), predicted_n=count_at(t, "predicted_n"), prompt_ms=number_at(t, "prompt_ms"), predicted_ms=number_at(t, "predicted_ms")))
+    match json.get(v, "usage"):
+        None | Some(json.Value.Null) => return None
+        Some(u) => return Some(Timings(prompt_n=count_at(u, "prompt_tokens"), cache_n=0, predicted_n=count_at(u, "completion_tokens"), prompt_ms=0.0, predicted_ms=0.0))
+
+fn delta(data: str) -> Result[Part, str]:
+    let v = json.parse(data).map_err(fn(e): f"bad SSE chunk: {json.describe(e)}")?
+    match json.get(v, "error"):
+        None | Some(json.Value.Null) => pass
+        Some(e) => return Err(f"model server error: {json.to_str(e)}")
+    let piece = json.get(v, "choices").and_then(fn(c): json.at(c, 0)).and_then(fn(c): json.get(c, "delta")).unwrap_or(json.Value.Null)
+    let text_in = fn(key: str): json.get(piece, key).and_then(fn(c): json.as_str(c)).unwrap_or("")
+    let thought = text_in("reasoning_content")
+    return Ok(Part(text=text_in("content"), reasoning=thought if thought != "" else text_in("reasoning"), timings=timings_in(v)))
+
+async fn receive(cfg: config.Config, msgs: list[Message], style: Style, halt: stop.Stop, watcher: Watcher, live: Rc[Option[fetch.Stream]]) -> Result[Reply, str]:
+    let s = (await open(cfg, msgs, style))?
+    live.set(Some(s))
+    var got = Reply(text="", timings=no_timings())
+    var failure = ""
+    while not halt.is_hit():
+        match await s.event():
+            Err(e) =>
+                failure = f"the model stream broke: {e.text()}"
+                break
+            Ok(None) => break
+            Ok(Some(e)) =>
+                if e.data == "[DONE]" or halt.is_hit():
+                    break
+                match delta(e.data):
+                    Err(why) =>
+                        failure = why
+                        break
+                    Ok(part) =>
+                        got.text += part.text
+                        got.timings = part.timings.unwrap_or(got.timings)
+                        if part.reasoning != "":
+                            let tell = watcher.reasoning
+                            tell(part.reasoning)
+                        if part.text != "":
+                            let tell = watcher.text
+                            tell(got.text)
+    live.set(None)
+    s.close()
+    if failure != "":
+        return Err(failure)
+    return Ok(got)
+
+async fn deliver(cfg: config.Config, msgs: list[Message], style: Style, halt: stop.Stop, watcher: Watcher, live: Rc[Option[fetch.Stream]], tx: thread.Sender[Option[Result[Reply, str]]]):
+    tx.send(Some(await receive(cfg, msgs, style, halt, watcher, live)))
+
+async fn chat(cfg: config.Config, msgs: list[Message], style: Style, halt: stop.Stop, watcher: Watcher) -> Result[Reply, str]:
+    if halt.is_hit():
+        return Err("cancelled")
+    let (tx, rx) = thread.channel[Option[Result[Reply, str]]]()
+    let live: Rc[Option[fetch.Stream]] = rc(None)
+    let (wake, stream, ended) = (tx, live, halt)
+    halt.on_fire(fn():
+        wake.send(None)
+        match stream.replace(None):
+            Some(s) => s.close()
+            None => pass
+    )
+    let work = deliver(cfg, msgs, style, halt, watcher, live, tx)
+    let got = await rx.recv()
+    ended.done()
+    return got.unwrap_or(Err("cancelled"))
+
+async fn server_context(cfg: config.Config) -> int:
+    if cfg.openai or cfg.context_limit > 0:
+        return 0
+    var r = fetch.request("GET", cfg.server + "/props")
+    r.timeout_ms = 3000
+    match await fetch.send(r):
+        Err(_) => return 0
+        Ok(res) => return count_at(json.get(json.parse(bin.lossy_text(res.body)).unwrap_or(json.Value.Null), "default_generation_settings").unwrap_or(json.Value.Null), "n_ctx")
+
+fn asking(cfg: config.Config, method: str, target: str) -> fetch.Request:
+    var r = fetch.request(method, cfg.server + target)
+    r.timeout_ms = 3000
+    r.max_redirects = 0
+    match cfg.api_key:
+        Some(key) => r.headers.push(("Authorization", f"Bearer {key}"))
+        None => pass
+    return r
+
+async fn health(cfg: config.Config) -> bool:
+    for target in ["/health", "/v1/models"] if cfg.openai else ["/health"]:
+        match await fetch.send(asking(cfg, "GET", target)):
+            Ok(res) =>
+                if res.status == 200:
+                    return true
+            Err(_) => pass
+    return false
+
+async fn wait_ready(cfg: config.Config, limit_ms: int) -> Result[(), str]:
+    let began = time.now_ms()
+    while true:
+        let probe = cfg
+        if await health(probe):
+            return Ok(())
+        if time.now_ms() - began > limit_ms:
+            break
+        await task.sleep_ms(500)
+    let hint = "check `server`, `model` and `api_key_env` in the config" if cfg.openai else "start the model with `agent serve`"
+    return Err(f"the model server at {cfg.server} is not ready: {hint}")
+
+async fn fetched(cfg: config.Config, method: str, target: str, body: str) -> Result[json.Value, str]:
+    var r = asking(cfg, method, target)
+    r.timeout_ms = 30000
+    r.headers.push(("Content-Type", "application/json"))
+    r.body = bin.from_text(body)
+    match await fetch.send(r):
+        Err(e) => return Err(f"{target}: {e.text()}")
+        Ok(res) =>
+            if res.status != 200:
+                return Err(f"{target} returned {res.status}")
+            return json.parse(bin.lossy_text(res.body)).map_err(fn(_): f"{target} did not return JSON")
+
+async fn count_tokens(cfg: config.Config, text: str) -> Result[int, str]:
+    if cfg.openai:
+        return Ok((text.len() + 3) / 4)
+    let got = (await fetched(cfg, "POST", "/tokenize", json.to_str(json.obj([("content", json.Value.Str(text))]))))?
+    match json.get(got, "tokens"):
+        Some(json.Value.Arr(items)) => return Ok(items.len())
+        _ => return Err("unexpected /tokenize response")

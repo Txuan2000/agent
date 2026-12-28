@@ -1,0 +1,690 @@
+import advisor
+import config
+import outbound
+import stop
+import ui
+import std.editor
+import std.fs
+import std.io
+import std.json
+import std.keys
+import std.path
+import std.task
+import std.term
+import std.thread
+import std.time
+import std.width
+
+enum Input:
+    Line(str)
+    Closed
+    Phone
+    Model(str)
+    Paired
+
+struct Ask:
+    question: list[str]
+    options: list[str]
+    at: int
+    since: int
+    reply: thread.Sender[int]
+
+struct Screen:
+    color: bool
+    tty: bool
+    prompting: Rc[bool]
+    ed: Rc[editor.Editor]
+    status: Rc[str]
+    busy: Rc[str]
+    since: Rc[int]
+    frame: Rc[int]
+    above: Rc[int]
+    streamed: Rc[str]
+    tail: Rc[str]
+    asking: Rc[Option[Ask]]
+    halt: Rc[Option[stop.Stop]]
+    accept_all: Rc[bool]
+    accepted: Rc[list[str]]
+    used: Rc[int]
+    edited: Rc[list[str]]
+    verified: Rc[Option[bool]]
+    lines: thread.Sender[Input]
+    typed: Rc[Option[thread.Sender[Option[str]]]]
+    reading: Rc[bool]
+    paused: Rc[bool]
+    kb: Rc[Option[term.Keyboard]]
+    pumping: Rc[Option[task.Task[()]]]
+
+fn screen(lines: thread.Sender[Input], tty: bool, prompting: bool) -> Screen:
+    return Screen(color=term.enable_colors(), tty=tty, prompting=rc(prompting), ed=rc(editor.editor("> ")), status=rc(""), busy=rc(""), since=rc(0), frame=rc(0), above=rc(0), streamed=rc(""), tail=rc(""), asking=rc(None), halt=rc(None), accept_all=rc(false), accepted=rc([]), used=rc(0), edited=rc([]), verified=rc(None), lines=lines, typed=rc(None), reading=rc(false), paused=rc(false), kb=rc(None), pumping=rc(None))
+
+fn columns() -> int:
+    match term.size():
+        Some(size) => return size.0 if size.0 >= 20 else 20
+        None => return 100
+
+fn printable(s: str) -> str:
+    var out = ""
+    for c in s.replace("\r\n", "\n").replace("\t", "    ").chars():
+        let n = c.to_int()
+        if n == 10 or (n >= 32 and n != 127 and not (n >= 128 and n < 160)):
+            out += f"{c}"
+    return out
+
+fn counted(n: int, what: str) -> str:
+    return f"{n} {what}" + ("" if n == 1 else "s")
+
+fn without_end(s: str) -> str:
+    let kept = ("x" + s).trim()
+    return kept.slice(1, kept.len())
+
+fn fit(s: str, cells: int) -> str:
+    var out = ""
+    var used = 0
+    for c in printable(s).replace("\n", " ").chars():
+        used += width.of(c)
+        if used >= cells:
+            return out + "…"
+        out += f"{c}"
+    return out
+
+fn wrap(s: str, cells: int) -> list[str]:
+    var out: list[str] = []
+    for line in printable(s).split("\n"):
+        var row = ""
+        var used = 0
+        for c in line.chars():
+            let w = width.of(c)
+            if used + w > cells:
+                out.push(row)
+                row = ""
+                used = 0
+            row += f"{c}"
+            used += w
+        out.push(row)
+    return out
+
+fn up(rows: int) -> str:
+    return f"\u{1b}[{rows}A" if rows > 0 else ""
+
+impl Screen:
+    fn paint(self, code: str, s: str) -> str:
+        return f"\u{1b}[{code}m{s}\u{1b}[0m" if self.color and s != "" else s
+
+    fn dim(self, s: str) -> str:
+        return self.paint("2", s)
+
+    fn bold(self, s: str) -> str:
+        return self.paint("1", s)
+
+    fn accent(self, s: str) -> str:
+        return self.paint("38;5;173", s)
+
+    fn red(self, s: str) -> str:
+        return self.paint("31", s)
+
+    fn green(self, s: str) -> str:
+        return self.paint("32", s)
+
+    fn yellow(self, s: str) -> str:
+        return self.paint("33", s)
+
+    fn note(self, s: str):
+        self.out("  " + self.dim(printable(s)))
+
+    fn failure(self, s: str):
+        self.out("  " + self.red(printable(s)))
+
+    fn out(self, s: str):
+        self.draw(s + "\n")
+
+    fn wipe(self) -> str:
+        var ed = self.ed.get()
+        let gone = ed.erase()
+        self.ed.set(ed)
+        let rows = self.above.replace(0)
+        return gone + "\r" + up(rows) + "\u{1b}[J"
+
+    fn draw(self, printed: str):
+        if not self.tty:
+            io.write(printed)
+            io.flush()
+            return
+        let cols = columns()
+        var out = "\u{1b}[?2026h" + self.wipe() + printed
+        let rows = self.live(cols)
+        for row in rows:
+            out += row + "\r\n"
+        self.above.set(rows.len())
+        if self.asking.get().is_none() and self.prompting.get():
+            var ed = self.ed.get()
+            out += ed.render(cols)
+            self.ed.set(ed)
+        elif not rows.is_empty():
+            out += "\u{1b}[?25l"
+        else:
+            out += "\u{1b}[?25h"
+        io.write(out + "\u{1b}[?2026l")
+        io.flush()
+
+    fn live(self, cols: int) -> list[str]:
+        match self.asking.get():
+            Some(ask) => return self.menu(ask, cols)
+            None => pass
+        var rows: list[str] = []
+        if self.tail.get() != "":
+            rows.push("  " + fit(self.tail.get(), cols - 2))
+        if self.busy.get() != "":
+            let marks = ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢"]
+            let seconds = (time.now_ms() - self.since.get()) / 1000
+            let tail = f" ({seconds}s · esc to interrupt)"
+            rows.push("")
+            rows.push(self.accent(f"{marks[self.frame.get() % marks.len()]} {fit(self.busy.get(), cols - tail.len() - 4)}…") + self.dim(tail))
+        if self.prompting.get():
+            let status = fit(self.status.get(), cols - 8)
+            var used = 4
+            for c in status.chars():
+                used += width.of(c)
+            rows.push("")
+            rows.push(self.dim(f"── {status} " + "─".repeat(cols - used - 1 if cols - used > 1 else 0)))
+        return rows
+
+    fn menu(self, ask: Ask, cols: int) -> list[str]:
+        var rows = ["", self.dim("─".repeat(cols - 1))]
+        for line in ask.question:
+            rows.push(" " + fit(line, cols - 2))
+        for i in range(ask.options.len()):
+            let label = f"{i + 1}. {fit(ask.options[i], cols - 8)}"
+            rows.push(self.accent(f" ❯ {label}") if i == ask.at else f"   {label}")
+        rows.push(self.dim(" ↑↓ choose · Enter confirm · Esc cancel"))
+        return rows
+
+    fn answer(self, choice: int):
+        match self.asking.replace(None):
+            Some(ask) => ask.reply.send(choice)
+            None => pass
+        self.draw("")
+
+    fn menu_key(self, ask: Ask, e: keys.Event):
+        if time.now_ms() - ask.since < 300:
+            return
+        let last = ask.options.len() - 1
+        var now = ask
+        match e:
+            keys.Event.Key(keys.Code.Up, _, _, _) => now.at = now.at - 1 if now.at > 0 else last
+            keys.Event.Key(keys.Code.Down, _, _, _) => now.at = now.at + 1 if now.at < last else 0
+            keys.Event.Key(keys.Code.Enter, _, _, _) =>
+                self.answer(now.at)
+                return
+            keys.Event.Key(keys.Code.Esc, _, _, _) =>
+                self.answer(last)
+                return
+            keys.Event.Key(keys.Code.Char(c), ctrl, _, _) =>
+                if ctrl and c == 'c':
+                    self.interrupt()
+                    self.answer(last)
+                    return
+                let picked = f"{c}".parse_int().unwrap_or(0) - 1
+                if picked >= 0 and picked <= last:
+                    self.answer(picked)
+                    return
+            _ => pass
+        self.asking.set(Some(now))
+        self.draw("")
+
+    fn interrupt(self):
+        match self.halt.get():
+            Some(halt) =>
+                self.busy.set("Cancelling")
+                halt.fire()
+            None => pass
+
+    fn submit(self, text: str):
+        let gone = self.wipe()
+        var ed = self.ed.get()
+        let last = ed.finish()
+        if text.ends_with("\\"):
+            ed.set_text(text.slice(0, text.len() - 1) + "\n")
+            self.ed.set(ed)
+            io.write(gone)
+            self.draw("")
+            return
+        if ed.add_history(text):
+            remember(text)
+        self.ed.set(ed)
+        io.write(gone)
+        if text.trim() == "":
+            self.draw("")
+            return
+        let queued = "\n" + self.dim("  queued until the current task ends") if self.halt.get().is_some() else ""
+        self.out("\n" + self.paint("48;5;237", "> " + printable(text).replace("\n", "\n  ")) + queued)
+        self.lines.send(Input.Line(text))
+
+    fn key(self, e: keys.Event):
+        match self.asking.get():
+            Some(ask) =>
+                self.menu_key(ask, e)
+                return
+            None => pass
+        match e:
+            keys.Event.Key(keys.Code.Esc, _, _, _) => self.interrupt()
+            _ => pass
+        if not self.prompting.get():
+            match e:
+                keys.Event.Key(keys.Code.Char('c'), true, _, _) => self.interrupt()
+                _ => pass
+            return
+        var ed = self.ed.get()
+        let before = ed.text()
+        let outcome = ed.handle(e)
+        self.ed.set(ed)
+        match outcome:
+            editor.Outcome.Continue => self.draw("")
+            editor.Outcome.Submitted(text) => self.submit(text)
+            editor.Outcome.Eof => self.lines.send(Input.Closed)
+            editor.Outcome.Interrupted =>
+                let idle = self.halt.get().is_none()
+                let gone = self.wipe()
+                var fresh = self.ed.get()
+                let last = fresh.finish()
+                self.ed.set(fresh)
+                io.write(gone)
+                self.interrupt()
+                self.draw(self.dim("  /exit or Ctrl+D quits") + "\n" if idle and before == "" else "")
+
+    fn set_busy(self, what: str):
+        self.busy.set(what)
+        if not self.tty:
+            return
+        if what != "":
+            if self.since.get() == 0:
+                self.since.set(time.now_ms())
+        self.draw("")
+
+    fn begin(self, halt: stop.Stop):
+        self.since.set(0)
+        self.halt.set(Some(halt))
+
+    fn end(self):
+        self.halt.set(None)
+        self.tail.set("")
+        self.set_busy("")
+
+    fn choose(self, question: list[str], options: list[str]) -> task.Task[int]:
+        return choose(self, question, options)
+
+    fn permit(self, command: str) -> task.Task[bool]:
+        return permit(self, command)
+
+    fn read(self) -> task.Task[()]:
+        return read_plain(self)
+
+    fn advise(self, cfg: config.Config, q: outbound.Question) -> task.Task[Option[str]]:
+        return advise(self, cfg, q)
+
+    fn ticks(self) -> task.Task[()]:
+        return tick(self)
+
+    fn confirm(self, question: str) -> task.Task[bool]:
+        return confirm(self, question)
+
+    fn send(self, cfg: config.Config, question: str) -> task.Task[Option[str]]:
+        return send(self, cfg, question)
+
+    fn text_block(self, text: str, first: bool) -> str:
+        var out = ""
+        var lead = "\n" + self.accent("● ") if first else "  "
+        for line in text.strip_suffix("\n").unwrap_or(text).split("\n"):
+            out += lead + self.styled(line) + "\n"
+            lead = "  "
+        return out
+
+    fn styled(self, line: str) -> str:
+        if not self.color:
+            return line
+        let bare = line.trim()
+        if bare.starts_with("#") and bare.contains("# "):
+            return self.bold(bare.slice(bare.find("# ").unwrap_or(0) + 2, bare.len()))
+        if bare.starts_with("```"):
+            return self.dim(line)
+        return self.marked(self.marked(line, "`", "38;5;110"), "**", "1")
+
+    fn marked(self, line: str, mark: str, code: str) -> str:
+        let parts = line.split(mark)
+        if parts.len() % 2 == 0:
+            return line
+        var out = ""
+        for i in range(parts.len()):
+            out += parts[i] if i % 2 == 0 else self.paint(code, parts[i])
+        return out
+
+    fn stream(self, all: str):
+        if not self.tty:
+            return
+        let text = printable(all)
+        var done = self.streamed.get()
+        if not text.starts_with(done):
+            done = ""
+        let rows = text.split("\n")
+        let at = text.len() - rows[rows.len() - 1].len()
+        self.tail.set(rows[rows.len() - 1])
+        if at > done.len():
+            self.streamed.set(text.slice(0, at))
+            self.draw(self.text_block(text.slice(done.len(), at), done == ""))
+
+    fn finish_text(self, all: str):
+        let text = printable(all)
+        let done = self.streamed.get()
+        self.tail.set("")
+        var shown = ""
+        if text.starts_with(done):
+            shown = self.text_block(text.slice(done.len(), text.len()), done == "") if text.len() > done.len() else ""
+        else:
+            shown = self.text_block(text, true)
+        self.streamed.set(text)
+        self.draw(shown)
+
+    fn block(self, text: str, count: int, code: str) -> str:
+        let lines = without_end(printable(text)).split("\n")
+        var out = ""
+        for i in range(lines.len() if lines.len() <= count else count):
+            out += ("  ⎿  " if i == 0 else "     ") + self.paint(code, fit(lines[i], columns() - 6)) + "\n"
+        if lines.len() > count:
+            out += "     " + self.dim(f"… +{lines.len() - count} lines") + "\n"
+        return out
+
+    fn patch(self, patch: str, count: int) -> str:
+        let rows = printable(patch).lines().filter(fn(l): not l.starts_with("---") and not l.starts_with("+++") and not l.starts_with("\\"))
+        let added = rows.filter(fn(l): l.starts_with("+")).len()
+        let removed = rows.filter(fn(l): l.starts_with("-")).len()
+        var out = "  ⎿  " + self.dim(f"Added {counted(added, "line")}, removed {counted(removed, "line")}") + "\n"
+        var old = 0
+        var new = 0
+        var shown = 0
+        for line in rows:
+            if line.starts_with("@@"):
+                let marks = line.replace("-", "").replace("+", "").split(" ")
+                old = marks[1].split(",")[0].parse_int().unwrap_or(1) if marks.len() > 2 else 1
+                new = marks[2].split(",")[0].parse_int().unwrap_or(1) if marks.len() > 2 else 1
+                continue
+            shown += 1
+            if shown > count:
+                continue
+            let at = old if line.starts_with("-") else new
+            let row = fit(f"{" ".repeat(5 - f"{at}".len() if at < 100000 else 0)}{at} {line}", columns() - 6)
+            if line.starts_with("-"):
+                out += "     " + self.paint("48;5;52", row) + "\n"
+                old += 1
+            elif line.starts_with("+"):
+                out += "     " + self.paint("48;5;22", row) + "\n"
+                new += 1
+            else:
+                out += "     " + self.dim(row) + "\n"
+                old += 1
+                new += 1
+        if shown > count:
+            out += "     " + self.dim(f"… +{shown - count} lines") + "\n"
+        return out
+
+    fn footer(self, reason: str) -> str:
+        let files = printable(self.edited.get().join(", "))
+        let undo = "/undo (or `agent undo`) reverts"
+        if reason == "":
+            if files == "":
+                return ""
+            if self.verified.get() == Some(true):
+                return self.green("✓ ") + self.dim(f"changed {files} · verify passed · {undo}")
+            return self.yellow(f"⚠ changed {files} without automatic verification: review the diff above · {undo}")
+        var out = self.red(f"✗ {printable(reason)}")
+        if files != "":
+            out += "\n" + self.yellow(f"⚠ {files} stay changed: review them, or {undo}")
+        if reason.starts_with("stuck") or reason.starts_with("turn limit"):
+            out += "\n" + self.dim("The model went in circles. Try naming the file or function, splitting the task, or /ask.")
+        return out
+
+    fn show(self, e: json.Value):
+        match ui.text_at(e, "kind"):
+            "start" =>
+                self.edited.set([])
+                self.verified.set(None)
+                self.streamed.set("")
+            "llm" =>
+                let timings = json.get(e, "timings").unwrap_or(json.Value.Null)
+                self.used.set(ui.int_at(timings, "prompt_n") + ui.int_at(timings, "cache_n") + ui.int_at(timings, "predicted_n"))
+            "plan" => self.draw(self.bold("● Plan") + "\n" + self.block(ui.text_at(e, "text"), 20, "0"))
+            "progress" =>
+                let steps = ui.list_at(e, "steps").map(fn(s): s.replace("[x]", "☒").replace("[ ]", "☐").replace("[-]", "–"))
+                self.draw(self.block(steps.join("\n"), 10, "2"))
+            "lessons" => self.note(f"· {ui.list_at(e, "lessons").len()} lesson(s) from .agent/lessons.md apply to this request")
+            "retrieved" => self.note(f"· search terms: {ui.list_at(e, "keywords").join(", ")} → {ui.list_at(e, "files").join(", ")}")
+            "compacted" => self.note(f"✻ Compacted the conversation (~{ui.int_at(e, "tokens_before")} tokens) into a summary")
+            "advice" =>
+                let text = ui.text_at(e, "text")
+                if text != "":
+                    self.draw(self.accent("✦ ") + self.bold("Advice from the cloud advisor") + "\n" + self.block(text, 30, "0"))
+                else:
+                    self.note(f"advisor: {ui.text_at(e, "note")}")
+            "tool_call" => self.called(json.get(e, "call").unwrap_or(json.Value.Null))
+            "denied" => self.draw(self.block("denied", 1, "33"))
+            "tool_result" => self.draw(self.result(ui.text_at(e, "tool"), ui.text_at(e, "text"), ui.bool_at(e, "is_error")))
+            "edited" =>
+                let file = ui.text_at(e, "path")
+                if not self.edited.get().contains(file):
+                    self.edited.update(fn(v: inout list[str]): v.push(file))
+                self.draw(self.patch(ui.text_at(e, "diff"), 40))
+            "verify" =>
+                let ok = ui.bool_at(e, "ok")
+                self.verified.set(Some(ok))
+                let command = printable(ui.text_at(e, "command"))
+                if ok:
+                    self.out("\n" + self.green("✓ ") + self.dim(f"verify `{command}`"))
+                else:
+                    self.streamed.set("")
+                    self.draw("\n" + self.red("✗ ") + f"verify `{command}`\n" + self.block(ui.text_at(e, "output"), 12, "31"))
+            "done" =>
+                self.finish_text(ui.text_at(e, "summary"))
+                self.streamed.set("")
+                let last = self.footer("")
+                if last != "":
+                    self.out(last if self.verified.get().is_some() else "\n" + last)
+            "failed" =>
+                self.tail.set("")
+                self.streamed.set("")
+                self.out("\n" + self.footer(ui.text_at(e, "reason")))
+            _ => pass
+
+    fn called(self, call: json.Value):
+        if ui.text_at(call, "tool") == "done":
+            self.finish_text(ui.text_at(json.get(call, "args").unwrap_or(json.Value.Null), "summary"))
+            return
+        let (name, arg) = label(call)
+        self.out("\n" + self.accent("● ") + self.bold(name) + (f"({printable(arg)})" if arg != "" else ""))
+
+    fn result(self, tool: str, text: str, is_error: bool) -> str:
+        if is_error:
+            return self.block(text, 8, "31")
+        if tool == "edit":
+            return ""
+        if tool == "read_file":
+            return self.block("Read " + counted(text.lines().filter(fn(l): l.contains("| ")).len(), "line"), 1, "2")
+        let shown = text.strip_prefix("exit code 0\n").unwrap_or(text)
+        return self.block(shown if shown.trim() != "" else "(no output)", 5, "2")
+
+    fn load_history(self):
+        var ed = self.ed.get()
+        for line in history():
+            let kept = ed.add_history(line)
+        self.ed.set(ed)
+
+    fn keyboard_off(self):
+        match self.kb.replace(None):
+            Some(kb) => kb.close()
+            None => pass
+
+    fn resume(self):
+        if not self.tty:
+            return
+        self.paused.set(false)
+        match term.open():
+            None => self.lines.send(Input.Closed)
+            Some(kb) =>
+                self.kb.set(Some(kb))
+                self.pumping.set(Some(started(self, kb)))
+        self.draw("")
+
+    fn pause(self):
+        self.paused.set(true)
+        if not self.tty:
+            return
+        io.write(self.wipe() + "\u{1b}[?25h")
+        io.flush()
+
+fn label(call: json.Value) -> (str, str):
+    let args = json.get(call, "args").unwrap_or(json.Value.Null)
+    let file = ui.text_at(args, "path")
+    match ui.text_at(call, "tool"):
+        "search" =>
+            let glob = ui.text_at(args, "glob")
+            return ("Search", f"\"{ui.text_at(args, "pattern")}\"" + (f" in {glob}" if glob != "" else ""))
+        "read_file" =>
+            let start = ui.int_at(args, "start")
+            let end = ui.int_at(args, "end")
+            return ("Read", file + (f":{start if start > 0 else 1}-" + (f"{end}" if end > 0 else "") if start > 0 or end > 0 else ""))
+        "edit" => return ("Create" if ui.text_at(args, "search") == "" else "Update", file)
+        "run" => return ("Bash", ui.text_at(args, "command"))
+        "read" => return ("Read", ui.text_at(args, "command"))
+        "code" => return ("Code", f"{ui.text_at(args, "script").lines().filter(fn(l): l.contains("repo.") or l.contains("edit.")).len()} calls")
+        "git_status" => return ("GitStatus", "")
+        "git_diff" => return ("GitDiff", file)
+        other => return (other, "")
+
+async fn tick(s: Screen):
+    while s.tty:
+        if s.busy.get() != "" and s.asking.get().is_none() and not s.paused.get():
+            s.frame.set((s.frame.get() + 1) % 1000000)
+            s.draw("")
+        await task.sleep_ms(120)
+
+async fn read_plain(s: Screen):
+    if s.reading.get():
+        return
+    s.reading.set(true)
+    let got = await task.blocking(fn(): io.read_line())
+    s.reading.set(false)
+    match s.typed.replace(None):
+        Some(waiting) => waiting.send(got)
+        None =>
+            match got:
+                Some(line) => s.lines.send(Input.Line(line))
+                None => s.lines.send(Input.Closed)
+
+async fn choose(s: Screen, question: list[str], options: list[str]) -> int:
+    let busy = s.busy.get()
+    s.busy.set("")
+    var picked = options.len() - 1
+    if s.tty:
+        let (tx, rx) = thread.channel[int]()
+        s.asking.set(Some(Ask(question=question, options=options, at=picked, since=time.now_ms(), reply=tx)))
+        s.draw("")
+        picked = await rx.recv()
+    else:
+        let (tx, rx) = thread.channel[Option[str]]()
+        s.typed.set(Some(tx))
+        s.draw("? " + printable(question.join("\n")) + " [y/N] ")
+        let screen = s
+        let reader = read_plain(screen)
+        if ["y", "yes"].contains((await rx.recv()).unwrap_or("").trim().to_lower()):
+            picked = 0
+    if busy != "":
+        s.set_busy(busy)
+    return picked
+
+async fn confirm(s: Screen, question: str) -> bool:
+    return (await s.choose([question], ["Yes", "No"])) == 0
+
+async fn permit(s: Screen, command: str) -> bool:
+    if s.accept_all.get() or s.accepted.get().contains(command):
+        return true
+    var rows = wrap(command, columns() - 6)
+    if rows.len() > 12:
+        s.out(printable(command))
+        rows = rows.slice(0, 12)
+        rows.push("… (full command above)")
+    var question = ["Run this command?"]
+    question.extend(rows.map(fn(r): "  " + r))
+    let picked = await s.choose(question, ["Yes", "Yes, and don't ask again for this command in this session", "No"])
+    if picked == 1:
+        s.accepted.update(fn(v: inout list[str]): v.push(command))
+    return picked <= 1
+
+async fn advise(s: Screen, cfg: config.Config, q: outbound.Question) -> Option[str]:
+    let who = advisor.chosen(cfg)
+    if who.is_empty():
+        s.failure("no advisor CLI found (claude, codex, agy or copilot on PATH), or set advisor_cmd")
+        return None
+    let names = who.map(fn(a): a.label)
+    s.out("\n" + s.yellow("● ") + s.bold(printable(f"The agent wants to ask {names.join(", then ")}: {q.reason.split("\n")[0]}")))
+    s.note(f"{q.redactions} secret(s) removed, {q.masked.len()} term(s) masked. Exactly this text would be sent:")
+    var body = ""
+    for line in printable(q.text).lines():
+        body += "  " + s.dim("│ ") + line + "\n"
+    s.draw(body)
+    if not await s.confirm(f"Send it to {names[0]}?"):
+        return None
+    return await s.send(cfg, q.text)
+
+async fn send(s: Screen, cfg: config.Config, question: str) -> Option[str]:
+    s.set_busy("Asking the advisor")
+    let halt = s.halt.get().unwrap_or(stop.fresh())
+    let got = await advisor.ask(cfg, question, halt)
+    s.set_busy("")
+    match got:
+        Ok(reply) =>
+            for n in reply.notes:
+                s.note(n)
+            s.note(f"answered by {reply.by}")
+            return Some(reply.text)
+        Err(e) =>
+            s.failure(e)
+            return None
+
+fn front(s: Screen, cfg: config.Config) -> ui.Ui:
+    let (shown, waiting, writing, permitting, advising) = (s, s, s, s, s)
+    return ui.Ui(show=fn(e): shown.show(e), busy=fn(what): waiting.set_busy(what), answer=fn(text): writing.stream(text), approve=fn(command): permit(permitting, command), advise=fn(q): advise(advising, cfg, q))
+
+fn started(s: Screen, kb: term.Keyboard) -> task.Task[()]:
+    return pump(s, kb)
+
+async fn pump(s: Screen, kb: term.Keyboard):
+    while true:
+        match await kb.next():
+            Some(e) => s.key(e)
+            None => break
+    if not s.paused.get():
+        s.lines.send(Input.Closed)
+
+fn history_file() -> str:
+    return path.join(config.user_dir(), "prompts.jsonl")
+
+fn history() -> list[str]:
+    let lines = fs.read_text(history_file()).unwrap_or("").lines()
+    let from = lines.len() - 1000 if lines.len() > 1000 else 0
+    return lines.slice(from, lines.len()).map(fn(l): json.parse(l).ok().and_then(fn(v): json.as_str(v)).unwrap_or("")).filter(fn(l): l != "")
+
+fn remember(text: str):
+    let saved = fs.append_text(history_file(), json.to_str(json.Value.Str(text)) + "\n")
+
+fn matching(commands: list[str], typed: str) -> list[str]:
+    if not typed.starts_with("/") or typed.contains(" "):
+        return []
+    return commands.filter(fn(c): c.starts_with(typed))
+
+fn completion(found: list[str], typed: str) -> str:
+    return found[0].slice(typed.len(), found[0].len()) if typed.len() > 1 and not found.is_empty() else ""
+
+fn set_commands(s: Screen, commands: list[str]):
+    var ed = s.ed.get()
+    let (all, hints) = (commands, commands)
+    ed.complete = fn(line: str, at: int): matching(all, line) if at == line.chars().len() else []
+    ed.hint = fn(line: str): completion(matching(hints, line), line)
+    s.ed.set(ed)

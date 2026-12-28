@@ -1,0 +1,142 @@
+import config
+import search
+import tools
+import std.fs
+import std.path
+
+struct Lookup:
+    pattern: str
+    glob: str
+    files_only: bool
+    places: list[str]
+
+fn words(command: str) -> Result[list[str], str]:
+    var out: list[str] = []
+    var word = ""
+    var open = false
+    var quote = ' '
+    var escaped = false
+    for c in command.chars():
+        if escaped:
+            word += f"{c}"
+            escaped = false
+        elif quote != ' ':
+            if c == quote:
+                quote = ' '
+            elif c == '\\' and quote == '"':
+                escaped = true
+            else:
+                word += f"{c}"
+        elif c == '"' or c == '\'':
+            quote = c
+            open = true
+        elif c == '\\':
+            escaped = true
+            open = true
+        elif c.is_space():
+            if open:
+                out.push(word)
+            word = ""
+            open = false
+        elif ";&|<>`$".contains(f"{c}"):
+            return Err("shell operators are not allowed in read; issue one read command at a time")
+        else:
+            word += f"{c}"
+            open = true
+    if quote != ' ' or escaped:
+        return Err("unbalanced quotes in read command")
+    if open:
+        out.push(word)
+    return Ok(out)
+
+fn lookup(args: list[str]) -> Result[Lookup, str]:
+    var found = Lookup(pattern="", glob="", files_only=false, places=[])
+    var has_pattern = false
+    var any_case = false
+    var i = 0
+    while i < args.len():
+        let word = args[i]
+        i += 1
+        if ["-e", "--regexp", "-g", "--glob", "--include", "-t", "--type", "-A", "-B", "-C", "-m", "--max-count", "--context"].contains(word):
+            if i >= args.len():
+                return Err(f"missing value after {word}")
+            let value = args[i]
+            i += 1
+            if word == "-e" or word == "--regexp":
+                found.pattern = value
+                has_pattern = true
+            elif word == "-g" or word == "--glob" or word == "--include":
+                found.glob = value
+        elif word.starts_with("--include=") or word.starts_with("--glob="):
+            found.glob = word.slice(word.find("=").unwrap_or(0) + 1, word.len())
+        elif word.starts_with("-") and word.len() > 1:
+            if word == "--files-with-matches" or (not word.starts_with("--") and word.contains("l")):
+                found.files_only = true
+            if word.contains("i") and not word.starts_with("--") or word == "--ignore-case":
+                any_case = true
+        elif not has_pattern:
+            found.pattern = word
+            has_pattern = true
+        else:
+            found.places.push(word)
+    if not has_pattern:
+        return Err("read search needs a pattern; for example: rg 'needle' src")
+    if any_case:
+        found.pattern = "(?i)" + found.pattern
+    return Ok(found)
+
+fn look(cfg: config.Config, root: str, args: list[str]) -> Result[str, str]:
+    let wanted = lookup(args)?
+    if wanted.places.is_empty():
+        return search.search(root, wanted.pattern, wanted.glob, wanted.files_only)
+    let home = fs.real_path(root).map_err(fn(e): config.error_text(e))?
+    var out = ""
+    for place in wanted.places:
+        let real = tools.resolve_read(cfg, root, place)? if tools.slashes(place) != "." else home
+        let folder = fs.is_dir(real)
+        let base = real if folder else path.parent(real)
+        let glob = wanted.glob if folder else path.file_name(real)
+        let hits = search.search(base, wanted.pattern, glob, wanted.files_only)?
+        let shown = tools.inside(home, base).unwrap_or("" if base == home else tools.slashes(base))
+        if shown != "":
+            out += f"[in {shown}/]\n"
+        out += hits + ("" if hits.ends_with("\n") else "\n")
+    return Ok(tools.clip(out, tools.max_output()))
+
+fn is_plain_option(program: str, word: str) -> bool:
+    if ["--lines", "--bytes", "--all", "--human-readable", "--number", "--words"].contains(word):
+        return true
+    if word.len() < 2 or word.starts_with("--"):
+        return false
+    for c in word.slice(1, word.len()).chars():
+        if not (c >= '0' and c <= '9') and not (c >= 'a' and c <= 'z') and not (c >= 'A' and c <= 'Z'):
+            return false
+        if c == 'R' or c == 'L' or c == 'H' or (c == 'f' and program == "tail") or c == 'F':
+            return false
+    return true
+
+fn prepare(cfg: config.Config, root: str, parts: list[str]) -> Result[str, str]:
+    let program = parts[0]
+    if not ["cat", "ls", "head", "tail", "wc"].contains(program):
+        return Err("read accepts cat, ls, rg, grep, head, tail, or wc; use run for other commands")
+    var out = [program]
+    var files = 0
+    var i = 1
+    while i < parts.len():
+        let word = parts[i]
+        i += 1
+        if word.starts_with("-"):
+            if not is_plain_option(program, word):
+                return Err(f"option {word} is not allowed in read commands")
+            out.push(word)
+            if (word == "-n" or word == "-c") and (program == "head" or program == "tail"):
+                if i >= parts.len() or parts[i].strip_prefix("+").unwrap_or(parts[i]).parse_int().is_none():
+                    return Err(f"{word} needs a number")
+                out.push(parts[i])
+                i += 1
+        else:
+            out.push(tools.quoted(tools.slashes(tools.resolve_read(cfg, root, word)?)) if word != "." else ".")
+            files += 1
+    if files == 0 and program != "ls":
+        return Err("read command needs a file path (stdin is unavailable)")
+    return Ok(out.join(" "))

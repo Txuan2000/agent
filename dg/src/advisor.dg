@@ -1,0 +1,150 @@
+import config
+import outbound
+import shell
+import stop
+import std.fs
+import std.os
+import std.path
+import std.process
+
+struct Advisor:
+    label: str
+    command: list[str]
+
+struct Answer:
+    by: str
+    text: str
+    notes: list[str]
+
+fn presets() -> list[(str, Advisor)]:
+    return [
+        ("claude", Advisor(label="Claude Code", command=["claude", "--output-format", "text", "--no-session-persistence", "--strict-mcp-config", "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit", "-p"])),
+        ("codex", Advisor(label="Codex", command=["codex", "exec", "--skip-git-repo-check", "-s", "read-only"])),
+        ("antigravity", Advisor(label="Antigravity", command=["agy", "--sandbox", "--disable-slash-commands", "-p"])),
+        ("copilot", Advisor(label="GitHub Copilot", command=["copilot", "-s", "--no-custom-instructions", "--disable-builtin-mcps", "-p"])),
+    ]
+
+fn on_path(program: str) -> bool:
+    for dir in os.env("PATH").unwrap_or("").split(";"):
+        for extension in ["", ".exe", ".cmd", ".bat"]:
+            if dir != "" and fs.exists(path.join(dir, program + extension)):
+                return true
+    return false
+
+fn chosen(cfg: config.Config) -> list[Advisor]:
+    if not cfg.advisor_cmd.is_empty():
+        return [Advisor(label=cfg.advisor_cmd[0], command=cfg.advisor_cmd)]
+    let wanted = cfg.advisor.trim().to_lower()
+    var out: list[Advisor] = []
+    for (name, advisor) in presets():
+        if wanted == name or ((wanted == "" or wanted == "auto") and on_path(advisor.command[0])):
+            out.push(advisor)
+    return out
+
+fn login_keys() -> list[str]:
+    return ["GH_TOKEN", "GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"]
+
+fn clean_environment() -> dict[str, str]:
+    var out: dict[str, str] = {"MSYS_NO_PATHCONV": "1", "MSYS2_ARG_CONV_EXCL": "*"}
+    for (name, _) in outbound.environment():
+        if outbound.is_secret_name(name) and not login_keys().contains(name):
+            out[name] = ""
+    return out
+
+async fn run_one(cfg: config.Config, advisor: Advisor, question: str, halt: stop.Stop) -> Result[str, str]:
+    let sandbox = path.join(config.user_dir(), "advisor-sandbox")
+    let cleared = fs.remove_all(sandbox)
+    fs.create_dir_all(sandbox).map_err(fn(e): config.error_text(e))?
+    if not fs.list_dir(sandbox).unwrap_or(["?"]).is_empty():
+        return Err(f"cannot empty {sandbox}")
+    var how = process.launch()
+    how.cwd = sandbox
+    how.env = clean_environment()
+    how.stdin = process.Wiring.Nothing
+    var args = ["-c", "exec \"$@\"", "advisor"]
+    args.extend(advisor.command)
+    args.push(question)
+    match process.start(shell.bash(cfg), args, how):
+        Err(_) => return Err("cannot start it")
+        Ok(child) =>
+            halt.on_fire(fn(): child.kill())
+            let printed = shell.drain(child.out)
+            let complained = shell.drain(child.err)
+            let code = await child.wait_timeout(300000)
+            child.kill()
+            let leftover = child
+            let closing = shell.close_later(leftover)
+            let out = await printed
+            let err = await complained
+            child.close()
+            halt.done()
+            if halt.is_hit():
+                return Err("cancelled")
+            match code:
+                None => return Err("no answer after 300s")
+                Some(n) =>
+                    if n != 0:
+                        return Err(f"it exited with {n}: {err.trim()}")
+                    if out.trim() == "":
+                        return Err("it returned nothing")
+                    return Ok(out.trim())
+
+async fn ask(cfg: config.Config, question: str, halt: stop.Stop) -> Result[Answer, str]:
+    var notes: list[str] = []
+    for advisor in chosen(cfg):
+        let (settings, one, text, ending) = (cfg, advisor, question, halt)
+        match await run_one(settings, one, text, ending):
+            Ok(reply) => return Ok(Answer(by=advisor.label, text=reply, notes=notes))
+            Err(e) =>
+                notes.push(f"cannot ask {advisor.label}: {e}")
+                if halt.is_hit():
+                    break
+    if notes.is_empty():
+        return Err("no advisor CLI found (claude, codex, agy or copilot on PATH), or set advisor_cmd")
+    return Err(notes.join("\n"))
+
+fn answer_format() -> str:
+    return """
+
+You cannot see the project files: use only the text above. Reply in EXACTLY this format, nothing before or after it:
+CAUSE: <one sentence: the most likely cause>
+STEPS:
+1. <file>:<line or function>: <one concrete change or check>
+2. ... (at most 5 steps, in order)
+EDITS:
+<optional: the exact fix as blocks, SEARCH copied from text shown above>
+EDIT path/to/file
+<<<<<<< SEARCH
+exact current lines
+=======
+new lines
+>>>>>>> REPLACE
+CONFIDENCE: high | medium | low"""
+
+fn section(text: str, name: str, until: list[str]) -> str:
+    match text.find(name + ":"):
+        None => return ""
+        Some(at) =>
+            var body = text.slice(at + name.len() + 1, text.len())
+            for next in until:
+                body = body.split(f"\n{next}:")[0]
+            return body.trim()
+
+fn compact(answer: str) -> str:
+    let text = answer.replace("\r\n", "\n")
+    let cause = section(text, "CAUSE", ["STEPS", "EDITS", "CONFIDENCE"])
+    let steps = section(text, "STEPS", ["EDITS", "CONFIDENCE"])
+    if cause == "" and steps == "":
+        return shell.brief(answer.trim(), 2000)
+    let edits = section(text, "EDITS", ["CONFIDENCE"])
+    let confidence = section(text, "CONFIDENCE", []).split("\n")[0].trim().to_lower()
+    var out = ""
+    if cause != "":
+        out += f"Cause: {cause}\n"
+    if steps != "":
+        out += f"Steps:\n{steps}\n"
+    if edits.contains("<<<<<<< SEARCH"):
+        out += f"Suggested edits (check them against the file first):\n{shell.brief(edits, 2500)}\n"
+    if confidence != "":
+        out += f"Confidence: {confidence}\n"
+    return out

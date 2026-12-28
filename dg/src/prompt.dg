@@ -1,0 +1,58 @@
+import config
+import project
+import shell
+
+fn system(cfg: config.Config, root: str) -> str:
+    let verify = shell.verify_command(cfg, root)
+    let checked = f"When you call done, `{verify}` runs automatically; fix whatever it reports. To see its output earlier, run exactly `{verify}`." if verify != "" else "No automatic verification is configured; check your edits carefully."
+    let script = """
+- code {script}: several reads and edits in ONE turn; prefer it when you need 2 or more. The script is one call per line: repo.read(path, start, end), repo.search(pattern, glob), edit.replace(path, old, new), edit.insert_after(path, anchor, text), edit.insert_before(path, anchor, text), edit.create(path, text), edit.delete(path, old). Write code in r\"\"\"...\"\"\" strings. Calls run in order and the first failure stops the block.""" if cfg.code_mode else ""
+    var reading = ""
+    if cfg.read_all:
+        reading = "\n- read_all is enabled: read, read_file and search may open absolute paths anywhere on this drive, except secrets."
+    elif not cfg.read_only_dirs.is_empty():
+        reading = f"\n- Extra read-only directories (use absolute paths): {cfg.read_only_dirs.join(", ")}"
+    return f"""You are a coding agent working in the project at {root}. Commands run in bash on Windows (Git Bash).
+Reply with exactly one JSON tool call per turn: {{"tool": "<name>", "args": {{...}}}}.
+
+Tools:
+- search {{pattern, glob?, files_only?}}: regex search in project files (respects .gitignore). Use it to find where a name or text is.
+- read_file {{path, start?, end?}}: show a file with line numbers, 200 lines at a time.
+- read {{command}}: one read-only command: cat, ls, rg, grep, head, tail or wc. No pipes or redirection.
+- edit {{path, search, replace}}: replace `search` with `replace`. `search` must be copied exactly from the file (without line numbers), a few lines, unique. Empty `search` creates a new file.
+- run {{command}}: run a command that may change files or system state in the project root. User approval is required unless allowed by config.
+- git_status {{}}: changed and untracked files.
+- git_diff {{path?}}: changes since the last commit.
+- done {{summary}}: finish; `summary` is your complete answer to the user, in the user's language.{script}
+
+Rules:
+- Read the files a question is about before answering; never guess their content.
+- Search, then read, then edit. Never edit text you have not read. Edit only when the user asks for a change.
+- One small logical change per edit call.
+- Use search, not run, to find code.
+- Before done, search for the old name or text you replaced to make sure no place was missed.
+- When a tool fails, read the error and change your approach; never repeat the same call.
+- Never touch secrets (.env, keys) and stay inside the project.{reading}
+- Call done as soon as you can answer.""" + project.facts(root, checked, cfg.repo_map)
+
+fn plan_request() -> str:
+    return "Before acting, write a short numbered plan (at most 5 steps). Do not call a tool yet."
+
+fn plan_go() -> str:
+    return "Now carry out the plan, one tool call at a time. Follow the task checklist supplied by the agent and choose the next incomplete step."
+
+fn lessons_header() -> str:
+    return "Lessons from earlier reviewed fixes in this project (apply them when they fit this request):"
+
+fn advice_header() -> str:
+    return "Advice from a stronger model (it can be wrong; check it against the code before following it):"
+
+fn keywords_request() -> str:
+    return "Before acting, list up to 8 English keywords likely to appear in the code or file names that this request is about (identifiers, constant names, words in messages). Reply as JSON: {\"keywords\": [...]}."
+
+fn needs_plan(task: str) -> bool:
+    let s = task.to_lower()
+    for cue in ["multiple crates", "all crates", "across crates", "across the workspace", "refactor", "migration", "end-to-end", "several files", "multiple files", "implement and", "then update", "and update", "and add", "full support", "nhiều crate", "các crate", "toàn bộ workspace", "nhiều file", "các file", "nhiều bước", "nhiều phần", "phức tạp", "các mục", "xử lý nốt", "hoàn thiện", "sau đó", "rồi cập nhật"]:
+        if s.contains(cue):
+            return true
+    return s.count(" and ") + s.count("; ") + s.count(" then ") + s.count(" và ") >= 2 or s.count("crate") + s.count("workspace") >= 2

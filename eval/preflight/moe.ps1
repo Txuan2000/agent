@@ -116,7 +116,7 @@ foreach ($m in $Models) {
 
         # real agent loop on the small Python tasks (no cargo build, light on RAM)
         Push-Location $Repo
-        Exec "$Repo\target\release\agent-eval.exe" @('--server', "http://127.0.0.1:$Port", '--only', 'py', '--repeat', '1',
+        Exec "$Repo\dg\build\windows-x64\eval.exe" @('--server', "http://127.0.0.1:$Port", '--only', 'py', '--repeat', '1',
             '--label', "preflight $($m.name) ncmoe=$n") | Out-Null
         Pop-Location
     }

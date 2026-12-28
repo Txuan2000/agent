@@ -1,0 +1,111 @@
+import config
+import model
+import std.fs
+import std.path
+import std.process
+import std.time
+
+struct Server:
+    child: process.Child
+    log: str
+    ready_ms: int
+
+fn port_of(url: str) -> Result[int, str]:
+    let parts = url.split("://")
+    let host = parts[parts.len() - 1].split("/")[0]
+    let pieces = host.split(":")
+    if pieces.len() < 2:
+        return Ok(80)
+    match pieces[pieces.len() - 1].parse_int():
+        Some(port) =>
+            if port >= 1 and port <= 65535:
+                return Ok(port)
+        None => pass
+    return Err(f"bad port in {url}")
+
+fn command(cfg: config.Config) -> Result[list[str], str]:
+    let s = cfg.serve
+    if s.model == "":
+        return Err(f"set `model` under [serve] in {path.join(config.user_dir(), "config.toml")} (`agent config --user`)")
+    if not fs.exists(s.model):
+        return Err(f"model file not found: {s.model}")
+    var out = [s.bin, "-m", s.model, "--port", f"{port_of(cfg.server)?}", "-c", f"{s.ctx}", "-np", f"{s.parallel}", "-ngl", f"{s.gpu_layers}", "--jinja"]
+    if s.device != "":
+        out.extend(["--device", s.device])
+    if s.flash_attn:
+        out.extend(["-fa", "on"])
+    if s.kv_cache != "":
+        out.extend(["-ctk", s.kv_cache, "-ctv", s.kv_cache])
+    out.extend(["--cache-ram", f"{s.cache_ram_mb}"])
+    if not s.mmap:
+        out.push("--no-mmap")
+    if s.ctx_checkpoints > 0:
+        out.extend(["--ctx-checkpoints", f"{s.ctx_checkpoints}"])
+    out.extend(s.extra)
+    return Ok(out)
+
+fn free_mib(list: str, device: str) -> Option[int]:
+    for line in list.lines():
+        if line.trim().starts_with(device + ":") and line.contains(" MiB free"):
+            let words = line.split(" MiB free")[0].replace("(", " ").split(" ")
+            return words[words.len() - 1].parse_int()
+    return None
+
+fn running(bin: str) -> int:
+    let name = path.file_name(bin).to_lower().strip_suffix(".exe").unwrap_or(path.file_name(bin).to_lower())
+    match process.run_timeout("tasklist", ["/FI", f"IMAGENAME eq {name}.exe", "/NH", "/FO", "CSV"], 10000):
+        Ok(ran) => return ran.stdout.lines().filter(fn(l): l.to_lower().contains(name)).len()
+        Err(_) => return 0
+
+fn memory_note(cfg: config.Config) -> str:
+    let s = cfg.serve
+    if s.device == "":
+        return ""
+    let size = fs.stat(s.model).map(fn(f): f.size / 1048576).unwrap_or(0)
+    let listed = process.run_timeout(s.bin, ["--list-devices"], 20000).map(fn(r): r.stdout + r.stderr).unwrap_or("")
+    match free_mib(listed, s.device):
+        None => return f"WARN device {s.device} not found in `{s.bin} --list-devices`"
+        Some(free) =>
+            if size * 10 > free * 9:
+                return f"WARN model is {size} MiB but {s.device} has {free} MiB free: layers will spill out of VRAM and generation slows down a lot. Use a smaller quant or lower gpu_layers."
+            return f"{s.device}: {free} MiB free, model {size} MiB"
+
+fn tail(file: str, count: int) -> str:
+    let lines = fs.read_text(file).unwrap_or("").lines()
+    return lines.slice(lines.len() - count if lines.len() > count else 0, lines.len()).join("\n")
+
+async fn start(cfg: config.Config, force: bool, note: owned fn(str)) -> Result[Server, str]:
+    let line = command(cfg)?
+    let probe = cfg
+    if await model.health(probe):
+        return Err(f"a model server already answers at {cfg.server}; use it, or stop it first")
+    let others = running(cfg.serve.bin)
+    if others > 0 and not force:
+        return Err(f"{others} llama-server process(es) already running. Two servers on one GPU fight for VRAM and get about 10x slower. Stop them, or force it.")
+    let memory = memory_note(cfg)
+    if memory != "":
+        note(memory)
+    let log = path.join(config.user_dir(), "llama-server.log")
+    fs.write_text(log, "").map_err(fn(e): config.error_text(e))?
+    var how = process.launch()
+    how.stdin = process.Wiring.Nothing
+    how.stdout = process.Wiring.ToFile(log)
+    how.stderr = process.Wiring.ToFile(log)
+    match process.start(line[0], line.slice(1, line.len()), how):
+        Err(_) => return Err(f"cannot start {line[0]}")
+        Ok(child) =>
+            let began = time.now_ms()
+            while true:
+                match await child.wait_timeout(500):
+                    Some(code) =>
+                        child.close()
+                        return Err(f"llama-server exited ({code}) while loading. Last log lines:\n{tail(log, 15)}")
+                    None => pass
+                let again = cfg
+                if await model.health(again):
+                    break
+                if time.now_ms() - began > 300000:
+                    child.kill()
+                    child.close()
+                    return Err(f"llama-server not ready after 300s; log: {log}")
+            return Ok(Server(child=child, log=log, ready_ms=time.now_ms() - began))

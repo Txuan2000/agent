@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.dg/toolchain
+          key: dg-0.1.3-${{ runner.os }}
+      - run: npm install -g @dungeon2k/dng@0.1.3
+      - run: dg fmt --check dg/src
+      - run: make test
+      - run: node .github/verify.mjs
+      - run: make build
+      - run: make relay
+      - run: make pi
+      - name: Install into a new folder, then over it
+        run: |
+          $folder = "$env:RUNNER_TEMP\agent bin"
+          foreach ($round in 1, 2) { & ./deploy/install.ps1 -Source dg/build/windows-x64/agent.exe -Folder $folder }
+          & "$folder\agent.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - run: node dg/web/jscrypto.test.mjs
+      - run: node vscode/test/advise.test.js
+      - run: node vscode/test/cancel.test.js

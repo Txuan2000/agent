@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1f">
+<title>Agent · Remote</title>
+<style>
+  :root { color-scheme:dark; --text:#f1f4fb; --dim:#b9c2d8; --ok:#5fe0ad; --bad:#ff8d85; --warn:#ffc861; --acc:#2f6bff;
+    --glass:linear-gradient(160deg,rgba(255,255,255,.14),rgba(18,24,44,.42)); --bar:linear-gradient(160deg,rgba(255,255,255,.12),rgba(12,17,34,.66));
+    --edge:rgba(255,255,255,.22); --ink:rgba(7,11,26,.55); --shine:inset 0 1px 0 rgba(255,255,255,.35); --drop:0 10px 30px rgba(0,0,0,.32); --spring:cubic-bezier(.2,1.3,.4,1); }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; background:#0a0f1f; color:var(--text); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  body::before, body::after { content:""; position:fixed; width:95vmin; height:95vmin; border-radius:50%; filter:blur(70px); opacity:.6; z-index:-1; pointer-events:none; }
+  body::before { background:#2f5cf0; top:-30vmin; left:-30vmin; } body::after { background:#a8487c; bottom:-25vmin; right:-35vmin; }
+  header, footer { position:fixed; z-index:2; left:10px; right:10px; max-width:860px; margin:0 auto; background:var(--bar); border:1px solid var(--edge); box-shadow:var(--shine),var(--drop); -webkit-backdrop-filter:blur(24px) saturate(1.5); backdrop-filter:blur(24px) saturate(1.5); }
+  header { top:calc(10px + env(safe-area-inset-top)); display:flex; align-items:center; gap:8px; padding:9px 10px 9px 18px; border-radius:999px; }
+  header h1 { font-size:16px; font-weight:600; margin:0; flex:1; white-space:nowrap; }
+  .pill { font-size:12.5px; padding:4px 11px; border-radius:999px; background:var(--ink); border:1px solid var(--edge); color:var(--dim); white-space:nowrap; }
+  .pill.ok { color:var(--ok); border-color:rgba(95,224,173,.5); } .pill.bad { color:var(--bad); border-color:rgba(255,141,133,.5); } .pill.warn { color:var(--warn); border-color:rgba(255,200,97,.5); }
+  select { font:inherit; font-size:13px; color:var(--text); background:var(--ink); border:1px solid var(--edge); border-radius:999px; padding:5px 10px; max-width:42vw; }
+  main { padding:calc(78px + env(safe-area-inset-top)) 14px 190px; max-width:860px; margin:0 auto; }
+  .center { text-align:center; color:var(--dim); padding:40px 10px; }
+  .you, .steps, .approval, .q { border:1px solid var(--edge); box-shadow:var(--shine),var(--drop); animation:rise .45s var(--spring); }
+  .you { margin:18px 0 10px auto; max-width:85%; width:fit-content; background:linear-gradient(160deg,rgba(96,146,255,.6),rgba(36,72,180,.6)); border-radius:24px 24px 8px 24px; padding:10px 16px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .steps { margin:8px 0; border-radius:22px; background:var(--glass); }
+  .steps > summary { list-style:none; cursor:pointer; padding:11px 16px; color:var(--dim); font-size:14px; display:flex; gap:8px; align-items:center; }
+  .steps > summary::-webkit-details-marker { display:none; }
+  .steps > summary .chev { transition:transform .3s var(--spring); } .steps[open] > summary .chev { transform:rotate(90deg); }
+  .steps .last { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .steps .body { padding:2px 16px 12px; border-top:1px solid rgba(255,255,255,.12); }
+  .step { font-size:14px; padding:6px 0; overflow-wrap:anywhere; }
+  .step .t { color:var(--dim); } .step.err .t { color:var(--bad); }
+  .answer { margin:8px 2px 4px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .answer.failed { color:#ffc4bf; } .answer .meta { color:var(--dim); font-size:13px; margin-top:6px; }
+  .note { color:var(--dim); font-size:14px; margin:6px 0; }
+  pre { margin:6px 0 0; white-space:pre-wrap; font:13px/1.45 ui-monospace,Consolas,monospace; color:#e2e8f6; max-height:300px; overflow:auto; background:var(--ink); border:1px solid rgba(255,255,255,.1); border-radius:14px; padding:8px 12px; }
+  details.inner summary { cursor:pointer; color:var(--dim); }
+  .add { color:#8ff0b8; } .del { color:#ffa29a; }
+  .approval { margin:10px 0; border-color:rgba(255,200,97,.55); background:linear-gradient(160deg,rgba(255,206,120,.24),rgba(50,36,14,.55)); border-radius:26px; padding:14px 16px; }
+  .row { display:flex; gap:10px; margin-top:12px; }
+  button { font:inherit; border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:10px 18px; color:#fff; background:var(--acc); box-shadow:var(--shine); transition:transform .3s var(--spring),background .2s,opacity .2s; }
+  button:active { transform:scale(.94); } :focus-visible { outline:2px solid #9dbdff; outline-offset:2px; }
+  button.secondary { background:rgba(255,255,255,.14); } button.danger { background:#c9382f; } button.ok { background:#14785a; }
+  #act { min-width:76px; min-height:46px; } #act:disabled { opacity:.45; }
+  footer { bottom:calc(10px + env(safe-area-inset-bottom)); padding:8px 10px 10px; border-radius:32px; }
+  footer .inner { display:flex; gap:8px; align-items:flex-end; }
+  #busy { color:var(--dim); font-size:13.5px; padding:2px 10px 8px; } #busy:empty { display:none; }
+  #queue:empty { display:none; } #queue { margin-bottom:8px; display:flex; flex-direction:column; gap:6px; }
+  .q { display:flex; gap:8px; align-items:center; font-size:14px; background:var(--ink); border-radius:999px; padding:5px 6px 5px 14px; }
+  .q span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .q button { padding:3px 11px; background:rgba(255,255,255,.14); font-size:14px; }
+  textarea, input[type=text] { font:inherit; color:var(--text); background:var(--ink); border:1px solid var(--edge); border-radius:23px; padding:10px 16px; }
+  textarea { flex:1; min-width:0; resize:none; min-height:46px; max-height:160px; } input[type=text] { width:100%; }
+  ::placeholder { color:#a9b3cb; opacity:1; }
+  @keyframes rise { from { opacity:0; transform:translateY(12px) scale(.97); } }
+  @media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+  @media (prefers-reduced-transparency:reduce) { :root { --glass:#18203a; --bar:#141b32; --ink:#0c1226; } body::before, body::after { display:none; } header, footer { -webkit-backdrop-filter:none; backdrop-filter:none; } .approval { background:#38290f; } .you { background:#24469f; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Agent</h1>
+  <button id="scan" class="secondary" title="Quét mã QR /rc" hidden style="padding:4px 10px;font-size:13px;white-space:nowrap;flex:none">⌖ QR</button>
+  <select id="model" title="Model" hidden></select>
+  <span id="path" class="pill">—</span>
+</header>
+<main id="log"><div class="center" id="hint">Đang kết nối…</div></main>
+<footer>
+  <div id="busy"></div>
+  <div id="queue"></div>
+  <div class="inner">
+    <textarea id="input" rows="1" placeholder="Giao việc cho agent…"></textarea>
+    <button id="act">Gửi</button>
+  </div>
+</footer>
+<script src="/jscrypto.js"></script>
+<script>
+"use strict";
+// Token: from the link's fragment (#t=...) — never sent to any server — or remembered on this device.
+// A QR token pairs once; the phone that used it keeps the session token it got (rc-pair:<qr>),
+// so scanning that code again on this phone resumes the session instead of breaking it.
+const useToken = (t) => localStorage.setItem("rc-token", localStorage.getItem("rc-pair:" + t) || t);
+const params = new URLSearchParams(location.hash.slice(1));
+if (params.get("t")) { useToken(params.get("t")); history.replaceState(null, "", location.pathname); }
+let token = localStorage.getItem("rc-token") || "";
+// a new /rc link opened on this page only changes the fragment: switch to its token
+addEventListener("hashchange", () => { const t = new URLSearchParams(location.hash.slice(1)).get("t"); if (t) { useToken(t); location.reload(); } });
+
+const $ = (id) => document.getElementById(id);
+const log = $("log");
+const enc = new TextEncoder(), dec = new TextDecoder();
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const b64 = (buf) => { let s = ""; for (const b of new Uint8Array(buf)) s += String.fromCharCode(b); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+let ws, key, room, pass, pc, dc, agentOnline = false, retry = 1000, relayOk = false;
+let running = false;      // one button: Stop while a task runs (and the box is empty), else Send
+let queue = [];
+const STUN = [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }];
+
+function esc(s) { return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function setPath(text, cls) { const p = $("path"); p.textContent = text; p.className = "pill " + (cls || ""); }
+const p2pOpen = () => !!dc && dc.readyState === "open";
+// The pill shows the path messages take: P2P wins; the relay only matters when P2P is down.
+function showPath() {
+  if (p2pOpen()) return setPath("P2P", "ok");
+  if (!relayOk) return setPath("mất kết nối", "bad");
+  setPath(agentOnline ? "relay 🔒" : "chờ agent", agentOnline ? "warn" : "");
+}
+function el(cls, html, parent = log) { const d = document.createElement("div"); d.className = cls; d.innerHTML = html; $("hint")?.remove(); parent.appendChild(d); scroll(); return d; }
+function scroll() { if (window.innerHeight + window.scrollY >= document.body.scrollHeight - 220) window.scrollTo(0, document.body.scrollHeight); }
+function diffHtml(diff) {
+  return esc(diff).split("\n").map((l) => l.startsWith("+") && !l.startsWith("+++") ? `<span class="add">${l}</span>` : l.startsWith("-") && !l.startsWith("---") ? `<span class="del">${l}</span>` : l).join("\n");
+}
+function callLabel(c) {
+  if (!c) return "";
+  const a = c.args || {};
+  if (c.tool === "code") return `code · ${(a.script || "").split("\n").filter((l) => /(repo|edit)\./.test(l)).length} lệnh`;
+  return `${c.tool} ${a.path || a.pattern || a.command || ""}`.trim();
+}
+
+// ---- turns: request bubble, collapsible steps, the agent's answer ----
+let turn = null; // { steps, body, last, count, files }
+function newTurn(text) {
+  if (text) el("you", esc(text));
+  const d = document.createElement("details");
+  d.className = "steps";
+  d.innerHTML = `<summary><span class="chev">›</span><span class="count">0 bước</span><span class="last"></span></summary><div class="body"></div>`;
+  $("hint")?.remove(); log.appendChild(d); scroll();
+  turn = { steps: d, body: d.querySelector(".body"), last: d.querySelector(".last"), count: 0, files: new Set() };
+  return turn;
+}
+function step(label, detailHtml, err) {
+  const t = turn || newTurn("");
+  t.count++;
+  t.steps.querySelector(".count").textContent = `${t.count} bước`;
+  t.last.textContent = "· " + label;
+  el("step" + (err ? " err" : ""), `<span class="t">${esc(label)}</span>${detailHtml || ""}`, t.body);
+}
+function answer(text, failed) {
+  const t = turn || newTurn("");
+  t.last.textContent = t.files.size ? `· ${t.files.size} file đã sửa` : "";
+  el("answer" + (failed ? " failed" : ""), esc(text));
+  turn = null;
+}
+
+// ---- crypto (relay path): AES-256-GCM, key = sha256("agent-rc-key:" + token) ----
+// WebCrypto exists only on HTTPS/localhost; a relay on the LAN (http://192.168.x.x) uses the
+// pure-JS implementation (jscrypto.js, checked byte for byte against WebCrypto).
+const subtle = crypto.subtle;
+let rawKey;
+async function digest(bytes) { return subtle ? new Uint8Array(await subtle.digest("SHA-256", bytes)) : jscrypto.sha256(bytes); }
+async function setupCrypto() {
+  room = hex(await digest(enc.encode(token)));
+  pass = hex(await digest(enc.encode("agent-rc-join:" + token)));
+  rawKey = await digest(enc.encode("agent-rc-key:" + token));
+  if (subtle) key = await subtle.importKey("raw", rawKey, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+async function seal(text) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = subtle ? new Uint8Array(await subtle.encrypt({ name: "AES-GCM", iv }, key, enc.encode(text))) : jscrypto.gcmEncrypt(rawKey, iv, enc.encode(text));
+  const out = new Uint8Array(12 + ct.length); out.set(iv); out.set(ct, 12);
+  return b64(out);
+}
+const usedNonces = new Set();
+async function unseal(s) {
+  const buf = unb64(s), iv = buf.slice(0, 12), ct = buf.slice(12);
+  const text = dec.decode(subtle ? await subtle.decrypt({ name: "AES-GCM", iv }, key, ct) : jscrypto.gcmDecrypt(rawKey, iv, ct));
+  if (usedNonces.has(hex(iv))) throw new Error("replayed message");
+  usedNonces.add(hex(iv));
+  return text;
+}
+
+// ---- transport: data channel when open (P2P), otherwise encrypted through the relay ----
+async function sendApp(obj) {
+  const text = JSON.stringify(obj);
+  if (dc && dc.readyState === "open") { dc.send(text); return; }
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "send", to: "agent", data: { kind: "enc", v: await seal(text) } }));
+}
+function relaySend(data) { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "send", to: "agent", data })); }
+
+async function startP2P() {
+  if (pc) { try { pc.close(); } catch {} }
+  dc = null;
+  pc = new RTCPeerConnection({ iceServers: STUN });
+  const ch = pc.createDataChannel("rc");
+  ch.onopen = () => { dc = ch; showPath(); };
+  ch.onclose = () => { if (dc === ch) dc = null; showPath(); };
+  ch.onmessage = (e) => onApp(e.data);
+  pc.onconnectionstatechange = () => showPath();
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise((res) => { if (pc.iceGatheringState === "complete") return res(); const t = setTimeout(res, 3000); pc.onicegatheringstatechange = () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); } }; });
+  relaySend({ kind: "offer", v: await seal(JSON.stringify(pc.localDescription)) });
+}
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => { retry = 1000; ws.send(JSON.stringify({ t: "join", room, role: "client", pass })); };
+  ws.onclose = () => { relayOk = false; showPath(); setTimeout(connect, retry); retry = Math.min(retry * 2, 15000); };
+  ws.onmessage = async (e) => {
+    const m = JSON.parse(e.data);
+    if (m.t === "joined") { relayOk = true; showPath(); }
+    else if (m.t === "agent") {
+      agentOnline = m.online; update();
+      showPath();
+      // a relay reconnect must not tear down a working P2P channel
+      if (m.online) { await sendApp({ type: "hello" }); if (!p2pOpen()) startP2P().catch(() => {}); }
+      else { setPath("agent offline", "bad"); if ($("hint")) $("hint").textContent = "Agent chưa bật /rc, hoặc mã QR đã cũ: chạy /rc trên máy và quét mã mới."; }
+    } else if (m.t === "msg") {
+      const d = m.data || {};
+      if (d.kind === "answer") { try { await pc?.setRemoteDescription(JSON.parse(await unseal(d.v))); } catch {} }
+      else if (d.kind === "enc") { try { onApp(await unseal(d.v)); } catch { el("note", "Không giải mã được: token không khớp?"); } }
+    } else if (m.t === "error") el("note", "relay: " + esc(m.error));
+  };
+}
+
+// ---- agent messages ----
+const seen = new Set();
+function onApp(text) {
+  let e; try { e = JSON.parse(text); } catch { return; }
+  switch (e.kind) {
+    case "rekey":
+      // the QR code paired this phone: keep the session token it was given, reconnect with it
+      if (/^[0-9a-f]{16,128}$/.test(e.t || "")) { localStorage.setItem("rc-pair:" + token, e.t); localStorage.setItem("rc-token", e.t); location.reload(); }
+      break;
+    case "hello_ack":
+      log.innerHTML = ""; seen.clear(); turn = null; setRunning(false); // the replay rebuilds it
+      if (!e.events) el("center", "Đã kết nối agent. Giao việc ở ô bên dưới.").id = "hint";
+      break;
+    case "busy": $("busy").textContent = e.what ? "⏳ " + e.what : ""; if (turn && e.what) turn.last.textContent = "· " + e.what; break;
+    case "start": setRunning(true); newTurn(e.task); break;
+    case "plan": step("kế hoạch", `<pre>${esc(e.text)}</pre>`); break;
+    case "lessons": step(`${(e.lessons || []).length} bài học áp dụng`, ""); break;
+    case "retrieved": step(`tìm file: ${(e.files || []).join(", ")}`, ""); break;
+    case "tool_call": step(callLabel(e.call), ""); break;
+    case "denied": step("bị từ chối: " + callLabel(e.call), "", true); break;
+    case "tool_result": if (turn) { const last = turn.body.lastElementChild; if (last) { last.classList.toggle("err", !!e.is_error); last.insertAdjacentHTML("beforeend", `<details class="inner"><summary>${e.is_error ? "lỗi" : "kết quả"}</summary><pre>${esc(e.text)}</pre></details>`); } } break;
+    case "edited": if (turn) turn.files.add(e.path); step("sửa " + e.path, `<pre>${diffHtml(e.diff)}</pre>`); break;
+    case "verify": step((e.ok ? "verify ✓ " : "verify ✗ ") + e.command, e.ok ? "" : `<pre>${esc(e.output)}</pre>`, !e.ok); break;
+    case "compacted": step(`tóm tắt hội thoại (${e.tokens_before} token)`, ""); break;
+    case "advice": step("💡 ý kiến advisor", `<pre>${esc(e.text || e.note || "")}</pre>`); break;
+    case "done": setRunning(false); $("busy").textContent = ""; answer(e.summary, false); break;
+    case "failed": setRunning(false); $("busy").textContent = ""; answer("Không xong: " + e.reason, true); break;
+    case "idle": setRunning(false); $("busy").textContent = ""; if (e.outcome === "cancelled") { if (turn) answer("Đã dừng.", true); else el("note", "■ Đã dừng."); } turn = null; break;
+    case "approval": approval(e); break;
+    case "approval_closed": document.querySelector(`[data-approval="${Number(e.id)}"]`)?.remove(); break;
+    case "queue": queue = e.items || []; renderQueue(); break;
+    case "models": renderModels(e.items || [], e.current); break;
+    case "rc_stopped": agentOnline = false; setRunning(false); setPath("đã tắt /rc", "bad"); el("note", "Máy tính đã tắt /rc. Chạy /rc và quét mã mới để kết nối lại."); break;
+  }
+}
+function approval(e) {
+  if (seen.has(e.id)) return; seen.add(e.id);
+  const body = e.what === "run"
+    ? `<b>Cho phép chạy lệnh?</b><pre>${esc(e.command)}</pre>`
+    : `<b>Gửi câu hỏi cho ${esc(e.advisor)}?</b> <span class="note">(${esc(e.reason)})</span><details class="inner"><summary>nội dung sẽ gửi</summary><pre>${esc(e.text)}</pre></details>`;
+  const d = el("approval", body + `<div class="row"><button class="ok">Cho phép</button><button class="secondary">Từ chối</button></div>`);
+  d.dataset.approval = Number(e.id);
+  const [yes, no] = d.querySelectorAll("button");
+  yes.onclick = () => { sendApp({ type: "approve", id: e.id, ok: true }); d.remove(); };
+  no.onclick = () => { sendApp({ type: "approve", id: e.id, ok: false }); d.remove(); };
+  if (navigator.vibrate) navigator.vibrate([40, 60, 40]);
+}
+function renderQueue() {
+  const q = $("queue"); q.innerHTML = "";
+  queue.forEach((t, i) => {
+    const d = document.createElement("div"); d.className = "q";
+    d.innerHTML = `<span>⏳ ${esc(t)}</span><button title="Bỏ khỏi hàng đợi">✕</button>`;
+    d.querySelector("button").onclick = () => sendApp({ type: "dequeue", index: i });
+    q.appendChild(d);
+  });
+}
+function renderModels(items, current) {
+  const s = $("model");
+  s.innerHTML = items.map((m) => `<option ${m === current ? "selected" : ""}>${esc(m)}</option>`).join("");
+  s.hidden = items.length === 0;
+  s.disabled = items.length < 2;
+}
+$("model").onchange = (e) => { sendApp({ type: "model", name: e.target.value }); el("note", `Đổi model → ${esc(e.target.value)} (áp dụng khi agent rảnh).`); };
+
+// ---- input: one button — Send (queues while a task runs) or Stop ----
+const input = $("input"), act = $("act");
+function setRunning(r) { running = r; update(); }
+function update() {
+  const has = !!input.value.trim();
+  if (running && !has) { act.textContent = "■"; act.title = "Dừng task đang chạy"; act.className = "danger"; act.disabled = !agentOnline; }
+  else { act.textContent = running ? "Xếp hàng" : "Gửi"; act.title = running ? "Chạy sau task hiện tại" : "Gửi việc cho agent"; act.className = ""; act.disabled = !has || !agentOnline; }
+}
+input.addEventListener("input", () => { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, 160) + "px"; update(); });
+act.onclick = () => {
+  const t = input.value.trim();
+  if (running && !t) { sendApp({ type: "cancel" }); if (navigator.vibrate) navigator.vibrate(30); act.disabled = true; return; }
+  if (!t) return;
+  sendApp({ type: "task", text: t });
+  input.value = ""; input.style.height = "auto";
+  update();
+};
+input.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) act.click(); });
+update();
+
+// Inside the Android app: scan QR codes with the app's own scanner.
+if (window.AgentApp) { $("scan").hidden = false; $("scan").onclick = () => AgentApp.scan(); }
+
+(async () => {
+  if (!token) {
+    $("hint").innerHTML = `Chưa có mã phiên. Chạy <b>/rc</b> trong agent rồi quét QR, hoặc dán link vào đây:<div class="row"><input type="text" id="paste" placeholder="https://…/#t=…"><button id="go">Mở</button>${window.AgentApp ? '<button id="scan2" class="secondary">Quét QR</button>' : ""}</div>`;
+    if ($("scan2")) $("scan2").onclick = () => AgentApp.scan();
+    $("go").onclick = () => { const v = $("paste").value.trim(); const i = v.indexOf("#t="); if (i >= 0) { useToken(v.slice(i + 3)); location.reload(); } };
+    return;
+  }
+  try { await setupCrypto(); connect(); } catch (err) { $("hint").textContent = err.message; }
+})();
+</script>
+</body>
+</html>

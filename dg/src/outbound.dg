@@ -1,0 +1,113 @@
+import store
+import tools
+import std.fs
+import std.path
+import std.process
+import std.regex
+
+struct Question:
+    reason: str
+    text: str
+    redactions: int
+    masked: list[(str, str)]
+
+impl Question:
+    fn unmask(self, reply: str) -> str:
+        var out = reply
+        for i in range(self.masked.len()):
+            let (placeholder, term) = self.masked[self.masked.len() - 1 - i]
+            out = out.replace(placeholder, term)
+        return out
+
+fn is_secret_name(name: str) -> bool:
+    let upper = name.to_upper()
+    return ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PWD", "CONN", "CREDENTIAL", "AUTH", "PRIVATE", "SAS", "DSN"].any(fn(s): upper.contains(s))
+
+fn environment() -> list[(str, str)]:
+    var out: list[(str, str)] = []
+    match process.run_timeout("cmd", ["/u", "/d", "/c", "chcp 65001>nul & set"], 10000):
+        Err(_) => return out
+        Ok(ran) =>
+            for line in ran.stdout.replace("\0", "").lines():
+                match line.find("="):
+                    Some(at) =>
+                        if at > 0:
+                            out.push((line.slice(0, at), line.slice(at + 1, line.len())))
+                    None => pass
+    return out
+
+fn env_file_values(text: str) -> list[str]:
+    var out: list[str] = []
+    for raw in text.lines():
+        match raw.find("="):
+            None => pass
+            Some(at) =>
+                let value = trim_quotes(raw.slice(at + 1, raw.len()).trim())
+                if value.len() >= 4:
+                    out.push(value)
+    return out
+
+fn trim_quotes(s: str) -> str:
+    var out = s
+    for q in ["\"", "'"]:
+        if out.len() >= 2 and out.starts_with(q) and out.ends_with(q):
+            out = out.slice(1, out.len() - 1)
+    return out
+
+fn known_secrets(root: str) -> list[str]:
+    var found: list[str] = []
+    for (name, value) in environment():
+        if is_secret_name(name) and value.len() >= 6:
+            found.push(value)
+    for name in fs.list_dir(root).unwrap_or([]):
+        let lower = name.to_lower()
+        if lower == ".env" or (lower.starts_with(".env.") and tools.is_denied(lower)):
+            found.extend(env_file_values(fs.read_text(path.join(root, name)).unwrap_or("")))
+    found.sort_by(fn(a, b): b.len() - a.len())
+    return found
+
+fn pattern(text: str) -> regex.Regex:
+    match regex.compile(text):
+        Ok(re) => return re
+        Err(e) => panic(e)
+
+fn looks_random(token: str) -> bool:
+    var upper = false
+    var lower = false
+    var digits = 0
+    for c in token.chars():
+        if c >= 'A' and c <= 'Z':
+            upper = true
+        elif c >= 'a' and c <= 'z':
+            lower = true
+        elif c >= '0' and c <= '9':
+            digits += 1
+    return upper and lower and digits >= 3
+
+fn prepare(reason: str, raw: str, secrets: list[str], mask_terms: list[str]) -> Result[Question, str]:
+    var out = raw
+    var redactions = 0
+    for s in secrets:
+        let n = out.count(s) if s != "" else 0
+        if n > 0:
+            redactions += n
+            out = out.replace(s, "[REDACTED]")
+    let before = out.count("[REDACTED")
+    out = store.redact(out)
+    let after = out.count("[REDACTED")
+    if after > before:
+        redactions += after - before
+    var masked: list[(str, str)] = []
+    for term in mask_terms:
+        if term.trim() == "":
+            continue
+        let placeholder = f"TERM_{masked.len() + 1}"
+        let re = pattern("(?i)" + regex.escape_text(term))
+        if re.is_match(out):
+            out = re.replace(out, placeholder)
+            masked.push((placeholder, term))
+    for m in pattern("[A-Za-z0-9+/_\\-]{32,}={0,2}").find_all(out):
+        let token = m.text
+        if looks_random(token):
+            return Err(f"refusing to send: `{token.slice(0, 4)}…{token.slice(token.len() - 4, token.len())}` looks like a credential (add it to .env so it is removed, or rephrase)")
+    return Ok(Question(reason=reason, text=out, redactions=redactions, masked=masked))

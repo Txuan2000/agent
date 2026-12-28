@@ -1,0 +1,306 @@
+import config
+import std.bin
+import std.fs
+import std.json
+import std.path
+
+enum Call:
+    Search(str, str, bool)
+    ReadFile(str, int, int)
+    Edit(str, str, str)
+    Run(str)
+    Read(str)
+    Code(str)
+    GitStatus
+    GitDiff(str)
+    Done(str)
+
+fn window() -> int:
+    return 200
+
+fn max_output() -> int:
+    return 5000
+
+fn max_line() -> int:
+    return 1000000000
+
+fn row_margin() -> int:
+    return 13
+
+fn schema(code_mode: bool) -> json.Value:
+    let text = """{"oneOf":[
+{"type":"object","properties":{"tool":{"type":"string","const":"search"},"args":{"type":"object","properties":{"pattern":{"type":"string"},"glob":{"type":["string","null"]},"files_only":{"type":"boolean"}},"required":["pattern"]}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"edit"},"args":{"type":"object","properties":{"path":{"type":"string"},"search":{"type":"string"},"replace":{"type":"string"}},"required":["path","search","replace"]}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"read_file"},"args":{"type":"object","properties":{"path":{"type":"string"},"start":{"type":["integer","null"]},"end":{"type":["integer","null"]}},"required":["path"]}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"run"},"args":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"read"},"args":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"git_status"},"args":{"type":"object","properties":{}}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"git_diff"},"args":{"type":"object","properties":{"path":{"type":["string","null"]}}}},"required":["tool","args"]},
+{"type":"object","properties":{"tool":{"type":"string","const":"done"},"args":{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}},"required":["tool","args"]}]}"""
+    let code = """{"type":"object","properties":{"tool":{"type":"string","const":"code"},"args":{"type":"object","properties":{"script":{"type":"string"}},"required":["script"]}},"required":["tool","args"]},"""
+    match json.parse(text.replace("{\"oneOf\":[", "{\"oneOf\":[" + code) if code_mode else text):
+        Ok(v) => return v
+        Err(e) => panic(json.describe(e))
+
+fn whole_line(n: float) -> int:
+    ensures result >= 0 and result <= max_line()
+    if n >= 1.0 and n <= 1000000000.0:
+        return n.to_int()
+    return 0
+
+fn line_number(args: json.Value, key: str, other: int) -> Result[int, str]:
+    match json.get(args, key):
+        None | Some(json.Value.Null) => return Ok(other)
+        Some(json.Value.Num(n)) =>
+            let line = whole_line(n)
+            if line == 0:
+                return Err(f"`{key}` is out of range")
+            return Ok(line)
+        Some(_) => return Err(f"`{key}` must be a number")
+
+fn text_arg(args: json.Value, key: str) -> Result[str, str]:
+    return json.get(args, key).and_then(fn(v): json.as_str(v)).ok_or(f"missing string argument `{key}`")
+
+fn parse(reply: str) -> Result[Call, str]:
+    let v = json.parse(reply).map_err(fn(e): json.describe(e))?
+    let args = json.get(v, "args").ok_or("missing `args`")?
+    match text_or_empty(v, "tool"):
+        "search" =>
+            let files_only = json.get(args, "files_only").and_then(fn(v): json.as_bool(v)).unwrap_or(false)
+            return Ok(Search(text_arg(args, "pattern")?, text_or_empty(args, "glob"), files_only))
+        "edit" => return Ok(Edit(text_arg(args, "path")?, text_arg(args, "search")?, text_arg(args, "replace")?))
+        "git_status" => return Ok(GitStatus)
+        "git_diff" => return Ok(GitDiff(text_or_empty(args, "path")))
+        "read" => return Ok(Read(text_arg(args, "command")?))
+        "code" => return Ok(Code(text_arg(args, "script")?))
+        "run" =>
+            let command = text_arg(args, "command")?
+            return Ok(Read(command) if is_read_command(command) else Run(command))
+        "read_file" =>
+            let start = line_number(args, "start", 1)?
+            return Ok(ReadFile(text_arg(args, "path")?, start, line_number(args, "end", start + window() - 1)?))
+        "done" => return Ok(Done(text_arg(args, "summary")?))
+        other => return Err(f"unknown tool `{other}`")
+
+fn is_read_command(command: str) -> bool:
+    let words = command.split_whitespace()
+    if words.is_empty() or not ["cat", "ls", "rg", "grep", "head", "tail", "wc"].contains(words[0]):
+        return false
+    return not command.chars().any(fn(c): ";&|<>`$\n".contains(f"{c}"))
+
+fn name_of(call: Call) -> str:
+    match call:
+        Search(_, _, _) => return "search"
+        ReadFile(_, _, _) => return "read_file"
+        Edit(_, _, _) => return "edit"
+        Run(_) => return "run"
+        Read(_) => return "read"
+        Code(_) => return "code"
+        GitStatus => return "git_status"
+        GitDiff(_) => return "git_diff"
+        Done(_) => return "done"
+
+fn text_or_empty(v: json.Value, key: str) -> str:
+    return text_arg(v, key).unwrap_or("")
+
+fn partial_summary(reply: str) -> str:
+    for text in [reply, reply + "\"}}", reply + "\"},\"tool\":\"done\"}"]:
+        match parse(text):
+            Ok(Done(summary)) => return summary
+            _ => pass
+    return ""
+
+fn quoted(s: str) -> str:
+    return "'" + s.replace("'", "'\\''") + "'"
+
+fn slashes(p: str) -> str:
+    return p.replace("\\", "/")
+
+fn is_denied(rel: str) -> bool:
+    let parts = slashes(rel).to_lower().split("/")
+    if parts.contains(".git"):
+        return true
+    let name = parts[parts.len() - 1]
+    if name.starts_with(".env.") and not name.starts_with(".env.local."):
+        return not [".example", ".sample", ".template"].any(fn(s): name.ends_with(s))
+    if name == ".env" or name.starts_with(".env.") or name.starts_with("id_rsa") or name.starts_with("id_ed25519"):
+        return true
+    return [".pem", ".key", ".p12", ".pfx"].any(fn(s): name.ends_with(s))
+
+fn is_reserved_name(name: str) -> bool:
+    let stem = name.to_lower().split(".")[0].trim()
+    if ["con", "prn", "aux", "nul", "conin$", "conout$"].contains(stem):
+        return true
+    return stem.len() > 3 and ["com", "lpt"].contains(stem.slice(0, 3)) and ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "¹", "²", "³"].contains(stem.slice(3, stem.len()))
+
+fn is_plain_name(name: str) -> bool:
+    if name == "" or name == "." or name == ".." or name.ends_with(".") or name.ends_with(" ") or is_reserved_name(name):
+        return false
+    return not name.chars().any(fn(c): c.to_int() < 32 or "<>:\"|?*".contains(f"{c}"))
+
+fn resolve(root: str, wanted: str) -> Result[str, str]:
+    let full = slashes(path.join(root, wanted))
+    if full.starts_with("//") or full.count(":") > 1:
+        return Err(f"path {wanted} is not allowed")
+    var existing = full
+    var missing = ""
+    while not fs.exists(existing) and not fs.is_link(existing):
+        let name = path.file_name(existing)
+        let up = path.parent(existing)
+        if not is_plain_name(name) or up == "" or up == existing:
+            return Err(f"path {wanted} is not allowed")
+        missing = "/" + name + missing
+        existing = up
+    if is_reserved_name(path.file_name(existing)):
+        return Err(f"path {wanted} is not allowed")
+    let real = fs.real_path(existing).map_err(fn(e): config.error_text(e))? + missing.replace("/", "\\")
+    match inside(fs.real_path(root).map_err(fn(e): config.error_text(e))?, real):
+        None => return Err(f"path {wanted} is outside the project")
+        Some(rel) =>
+            if rel == "":
+                return Err(f"path {wanted} is the project folder itself")
+            if is_denied(rel):
+                return Err(f"access to {wanted} is blocked (secrets or VCS internals)")
+            return Ok(real)
+
+fn parts_of(real: str) -> list[str]:
+    var parts = slashes(real).split("/")
+    while parts.len() > 1 and parts[parts.len() - 1] == "":
+        let last = parts.pop()
+    if parts[0].len() == 2 and parts[0].ends_with(":"):
+        parts[0] = parts[0].to_lower()
+    return parts
+
+fn inside(base: str, real: str) -> Option[str]:
+    let top = parts_of(base)
+    let parts = parts_of(real)
+    if top[0] == "" or parts.len() < top.len() or parts.slice(0, top.len()) != top:
+        return None
+    return Some(parts.slice(top.len(), parts.len()).join("/"))
+
+fn unmoved(root: str, file: str) -> Result[(), str]:
+    if resolve(root, file)? != file:
+        return Err(f"{file} now leads somewhere else")
+    return Ok(())
+
+fn resolve_read(cfg: config.Config, root: str, wanted: str) -> Result[str, str]:
+    match resolve(root, wanted):
+        Ok(file) => return Ok(file)
+        Err(e) =>
+            if not path.is_absolute(wanted) or (cfg.read_only_dirs.is_empty() and not cfg.read_all):
+                return Err(e)
+    let full = slashes(wanted)
+    if full.starts_with("//") or full.count(":") != 1:
+        return Err(f"path {wanted} is not allowed")
+    let real = fs.real_path(wanted).map_err(fn(e): config.error_text(e))?
+    if is_denied(real):
+        return Err(f"access to {wanted} is blocked (secrets or VCS internals)")
+    for dir in cfg.read_only_dirs:
+        let base = fs.real_path(path.join(root, dir)).unwrap_or("")
+        if base != "" and inside(base, real).is_some():
+            return Ok(real)
+    let home = fs.real_path(root).map_err(fn(e): config.error_text(e))?
+    if cfg.read_all and parts_of(home)[0].ends_with(":") and parts_of(home)[0] == parts_of(real)[0]:
+        return Ok(real)
+    return Err(f"path {wanted} is outside the project and the read_only_dirs")
+
+fn last_line(total: int, start: int, end: int) -> int:
+    requires start >= 1 and start <= total and end >= start
+    requires total <= max_line()
+    ensures result >= start and result <= total and result <= end
+    ensures result - start < window()
+    ensures result == total or result == end or result - start == window() - 1
+    var last = start + window() - 1
+    if end < last:
+        last = end
+    if total < last:
+        last = total
+    return last
+
+fn rows_that_fit(sizes: list[int], budget: int) -> int:
+    requires budget >= 0
+    ensures result >= 0 and result <= sizes.len()
+    var used = 0
+    var count = 0
+    while count < sizes.len():
+        invariant count >= 0 and count <= sizes.len()
+        invariant used >= 0 and used <= budget
+        let size = sizes[count]
+        if size < 0 or size > budget - used:
+            break
+        used += size
+        count += 1
+    return count
+
+fn head_and_tail(sizes: list[int], budget: int) -> (int, int):
+    requires budget >= 0 and budget <= max_line()
+    ensures result.0 >= 0 and result.1 >= 0
+    ensures result.0 <= sizes.len() - result.1
+    let head = rows_that_fit(sizes, budget - budget / 3)
+    var used = 0
+    var tail = 0
+    while tail < sizes.len() - head:
+        invariant tail >= 0 and tail <= sizes.len() - head
+        invariant used >= 0 and used <= budget / 3
+        let size = sizes[sizes.len() - 1 - tail]
+        if size < 0 or size > budget / 3 - used:
+            break
+        used += size
+        tail += 1
+    return (head, tail)
+
+fn first[T](items: list[T], count: int) -> list[T]:
+    requires count >= 0
+    return items.slice(0, count if count < items.len() else items.len())
+
+fn cut(line: str, limit: int) -> str:
+    if line.len() <= limit:
+        return line
+    return bin.lossy_text(bin.from_text(line).slice(0, limit)) + "…"
+
+fn clip(text: str, limit: int) -> str:
+    if text.len() <= limit:
+        return text
+    let rows = text.lines().map(fn(l): cut(l, 500))
+    let (head, tail) = head_and_tail(rows.map(fn(l): l.len() + 1), limit)
+    let omitted = rows.len() - head - tail
+    if omitted == 0:
+        return rows.join("\n")
+    var out = rows.slice(0, head)
+    out.push(f"[... {omitted} lines omitted ...]")
+    out.extend(rows.slice(rows.len() - tail, rows.len()))
+    return out.join("\n")
+
+fn shorten(text: str, limit: int) -> str:
+    let rows = text.lines()
+    let count = rows_that_fit(rows.map(fn(l): l.len() + 1), limit)
+    if count == rows.len():
+        return text
+    return rows.slice(0, count).join("\n") + f"\n[... {rows.len() - count} more lines ...]"
+
+fn read_file(root: str, wanted: str, start: int, end: int) -> Result[str, str]:
+    return show_file(resolve(root, wanted)?, wanted, start, end)
+
+fn show_file(file: str, wanted: str, start: int, end: int) -> Result[str, str]:
+    let bytes = fs.read_bytes(file).map_err(fn(e): config.error_text(e))?
+    if bytes.contains(0):
+        return Err(f"{wanted} looks like a binary file")
+    let lines = bin.lossy_text(bytes).lines()
+    let total = lines.len()
+    if total == 0:
+        return Ok(f"{wanted} is empty")
+    if total > max_line():
+        return Err(f"{wanted} has too many lines")
+    if start < 1 or start > total or end < start:
+        return Err(f"invalid range {start}-{end}: {wanted} has {total} lines")
+    let last = last_line(total, start, end)
+    let count = rows_that_fit(lines.slice(start - 1, last).map(fn(l): l.len() + row_margin()), max_output())
+    if count == 0:
+        return Err(f"line {start} of {wanted} is longer than {max_output()} bytes")
+    var out = ""
+    for i in range(count):
+        out += f"{start + i:>5}| {lines[start - 1 + i]}\n"
+    let next = start + count
+    if next <= total:
+        out += f"[lines {start}-{next - 1} of {total}; continue with start={next}]\n"
+    return Ok(out)

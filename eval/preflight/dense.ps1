@@ -55,7 +55,7 @@ foreach ($m in $Models) {
     if ($up) {
         $env:CARGO_BUILD_JOBS = '4'
         Push-Location $Repo
-        Exec "$Repo\target\release\agent-eval.exe" @('--only', 'rgx', '--repeat', '1', '--label', "rgx20 model $($m.name)") | Out-Null
+        Exec "$Repo\dg\build\windows-x64\eval.exe" @('--only', 'rgx', '--repeat', '1', '--label', "rgx20 model $($m.name)") | Out-Null
         Pop-Location
     } else {
         Get-Content $slog -Tail 25 | ForEach-Object { Log "  server| $_" }

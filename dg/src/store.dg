@@ -1,0 +1,116 @@
+import config
+import tools
+import std.fs
+import std.json
+import std.path
+import std.regex
+import std.sqlite
+import std.time
+
+struct Undo:
+    task: str
+    files: list[(str, Option[str])]
+
+struct Mask:
+    find: regex.Regex
+    with: str
+
+struct Log:
+    db: sqlite.Db
+    session: int
+    masks: Rc[list[Mask]]
+
+fn masks() -> list[Mask]:
+    var out: list[Mask] = []
+    for (pattern, with) in [
+        ("-----BEGIN [A-Z ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z ]*PRIVATE KEY-----", "[REDACTED PRIVATE KEY]"),
+        ("(?i)\\b((?:api[_-]?key|secret|token|passw(?:or)?d|authorization)\\b\\\\?\"?\\s*[:=]\\s*\\\\?\"?)[^\\s\"'\\\\,;]{6,}", "${1}[REDACTED]"),
+        ("\\bsk-[A-Za-z0-9_-]{20,}", "[REDACTED]"),
+        ("\\bgh[pousr]_[A-Za-z0-9]{30,}", "[REDACTED]"),
+        ("\\bgithub_pat_[A-Za-z0-9_]{30,}", "[REDACTED]"),
+        ("\\bAKIA[0-9A-Z]{16}\\b", "[REDACTED]"),
+        ("\\bxox[abprs]-[A-Za-z0-9-]{10,}", "[REDACTED]"),
+        ("\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}", "[REDACTED JWT]"),
+        ("\\bAIza[0-9A-Za-z_-]{35}\\b", "[REDACTED]"),
+        ("(?i)\\b(AccountKey|SharedAccessSignature|SharedAccessKey)=[^;\\s]+", "${1}=[REDACTED]"),
+        ("\\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@", "${1}[REDACTED]@"),
+    ]:
+        match regex.compile(pattern):
+            Ok(re) => out.push(Mask(find=re, with=with))
+            Err(e) => panic(e)
+    return out
+
+fn hide(s: str, with: list[Mask]) -> str:
+    var out = s
+    for m in with:
+        out = m.find.replace(out, m.with)
+    return out
+
+fn redact(s: str) -> str:
+    return hide(s, masks())
+
+fn begin(file: str, root: str, task: str) -> Result[Log, str]:
+    let db = open(file)?
+    match new_session(db, root, task):
+        Ok(session) => return Ok(Log(db=db, session=session, masks=rc(masks())))
+        Err(e) =>
+            db.close()
+            return Err(e)
+
+fn log(l: Log, kind: str, event: json.Value):
+    let saved = l.db.query("insert into events(session, ts, kind, data) values (?, ?, ?, ?)", [sqlite.Value.Int(l.session), sqlite.Value.Int(time.unix_ms()), sqlite.Value.Text(kind), sqlite.Value.Text(hide(json.to_str(event), l.masks.get()))])
+
+fn text_of(e: sqlite.Error) -> str:
+    return f"agent database: {e.text}"
+
+fn open(file: str) -> Result[sqlite.Db, str]:
+    fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+    let db = sqlite.open(file).map_err(fn(e): text_of(e))?
+    db.script("""pragma journal_mode = wal;
+create table if not exists sessions(id integer primary key, root text not null, task text not null, started integer not null);
+create table if not exists events(id integer primary key, session integer not null references sessions(id), ts integer not null, kind text not null, data text not null);
+create table if not exists snapshots(session integer not null references sessions(id), path text not null, before text, primary key(session, path));""").map_err(fn(e): text_of(e))?
+    return Ok(db)
+
+fn new_session(db: sqlite.Db, root: str, task: str) -> Result[int, str]:
+    db.query("insert into sessions(root, task, started) values (?, ?, ?)", [sqlite.Value.Text(root), sqlite.Value.Text(redact(task)), sqlite.Value.Int(time.unix_ms())]).map_err(fn(e): text_of(e))?
+    return Ok(db.last_id())
+
+fn snapshot(db: sqlite.Db, session: int, file: str, before: Option[str]) -> Result[(), str]:
+    let old = before.map(fn(t): sqlite.Value.Text(t)).unwrap_or(sqlite.Value.Null)
+    db.query("insert or ignore into snapshots(session, path, before) values (?, ?, ?)", [sqlite.Value.Int(session), sqlite.Value.Text(file), old]).map_err(fn(e): text_of(e))?
+    return Ok(())
+
+fn changes(db: sqlite.Db, root: str, limit: int) -> Result[list[Undo], str]:
+    var out: list[Undo] = []
+    for row in db.query("select id, task from sessions s where root = ? and exists (select 1 from snapshots where session = s.id) order by id desc limit ?", [sqlite.Value.Text(root), sqlite.Value.Int(limit)]).map_err(fn(e): text_of(e))?:
+        var undo = Undo(task="", files=[])
+        match row[1]:
+            sqlite.Value.Text(t) => undo.task = t
+            _ => pass
+        for kept in db.query("select path, before from snapshots where session = ? order by path", [row[0]]).map_err(fn(e): text_of(e))?:
+            match (kept[0], kept[1]):
+                (sqlite.Value.Text(file), sqlite.Value.Text(before)) => undo.files.push((file, Some(before)))
+                (sqlite.Value.Text(file), sqlite.Value.Null) => undo.files.push((file, None))
+                _ => return Err("agent database: unreadable snapshot")
+        out.push(undo)
+    return Ok(out)
+
+fn last_change(db: sqlite.Db, root: str) -> Result[Undo, str]:
+    let found = changes(db, root, 1)?
+    if found.is_empty():
+        return Err(f"no task has changed files in {root}")
+    return Ok(found[0])
+
+fn restore(root: str, undo: Undo) -> Result[(), str]:
+    for (file, _) in undo.files:
+        tools.unmoved(root, file)?
+    for (file, before) in undo.files:
+        match before:
+            Some(text) =>
+                fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+                fs.write_text(file, text).map_err(fn(e): config.error_text(e))?
+            None =>
+                if fs.exists(file):
+                    fs.remove(file).map_err(fn(e): config.error_text(e))?
+    return Ok(())

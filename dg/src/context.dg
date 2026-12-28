@@ -1,0 +1,62 @@
+import model
+
+fn keep_tail() -> int:
+    return 2
+
+fn limits(wanted_limit: int, wanted_compact: int, server: int) -> (int, int):
+    requires wanted_limit >= 0 and wanted_limit <= 1000000000
+    requires server >= 0 and server <= 1000000000
+    ensures result.0 >= 1000 and result.1 >= 1 and result.1 <= result.0
+    var limit = 12000
+    if wanted_limit > 0:
+        limit = wanted_limit
+    elif server > 0:
+        limit = server - 4036
+    if limit < 1000:
+        limit = 1000
+    if wanted_compact >= 1 and wanted_compact <= limit:
+        return (limit, wanted_compact)
+    return (limit, limit * 3 / 4)
+
+fn next_trigger(left: int, compact_at: int, limit: int) -> int:
+    requires limit >= 1000 and limit <= 1000000000
+    requires compact_at >= 1 and compact_at <= limit
+    requires left >= 0 and left <= 2000000000
+    ensures result >= compact_at and result <= limit
+    ensures result == limit or result >= left + limit / 4
+    let roomy = left + limit / 4
+    if roomy > limit:
+        return limit
+    if roomy > compact_at:
+        return roomy
+    return compact_at
+
+fn tail_start(count: int) -> int:
+    requires count > keep_tail() + 2
+    ensures result > 1 and result < count and count - result == keep_tail()
+    return count - keep_tail()
+
+fn estimate(sizes: list[int], counted: int, known: int) -> int:
+    requires counted >= 0 and counted <= sizes.len()
+    requires known >= 0 and known <= 1000000000
+    ensures result >= known and result <= 2000000000
+    var total = known
+    for i in range(counted, sizes.len()):
+        invariant total >= known and total <= 2000000000
+        let size = sizes[i]
+        if size > 0:
+            let tokens = size / 3 + 1
+            total = total + tokens if tokens <= 2000000000 - total else 2000000000
+    return total
+
+fn compact_request() -> str:
+    return "The conversation is getting too long. This turn only, answer in plain text, not JSON: summarize everything needed to continue: what the user asked, what you found (file paths, line numbers, names), what you changed, what is left to do, and mistakes to avoid. At most 200 words."
+
+fn compacted(msgs: list[model.Message], summary: str, changed: list[str], question: str) -> list[model.Message]:
+    var text = f"Summary of the conversation so far (older messages were removed to save context):\n{summary.trim()}"
+    if not changed.is_empty():
+        text += f"\nFiles changed so far in this task: {changed.join(", ")}"
+    text += f"\nCurrent request: {question}\nContinue from here. Re-read a file before editing it."
+    var out = [msgs[0], model.Message(role="user", content=text)]
+    out.extend(msgs.slice(tail_start(msgs.len()), msgs.len()))
+    return out

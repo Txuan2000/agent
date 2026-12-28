@@ -6,7 +6,7 @@ const os = require('os');
 const path = require('path');
 const { startRun } = require('../protocol');
 
-const bin = process.argv[2] || path.join(__dirname, '..', '..', 'target', 'release', process.platform === 'win32' ? 'agent.exe' : 'agent');
+const bin = process.argv[2] || path.join(__dirname, '..', '..', 'dg', 'build', 'windows-x64', 'agent.exe');
 const fixture = path.join(__dirname, '..', '..', 'eval', 'tasks', 'py-fix-add', 'repo');
 const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-protocol-'));
 fs.cpSync(fixture, cwd, { recursive: true });

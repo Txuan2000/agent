@@ -1,0 +1,231 @@
+import agent
+import config
+import context
+import model
+import project
+import prompt
+import server
+import shell
+import stop
+import store
+import terminal
+import tools
+import ui
+import std.fs
+import std.io
+import std.json
+import std.os
+import std.path
+import std.process
+
+fn repo_template() -> str:
+    return """# Agent settings for this repo. They override the user config (`agent config --user`).
+# Uncomment to change a value. Unknown keys are rejected.
+
+# verify = "npx tsc --noEmit"   # must pass before the agent may finish; default: detected; "" disables
+# plan = false                  # force planning on every task
+# auto_plan = true              # plan automatically for complex, multi-step tasks
+# repo_map = true               # file/definition map in the prompt
+# code_mode = true              # `code` tool: several reads/edits per turn
+# max_turns = 25
+# max_verify_attempts = 3
+# run_timeout_secs = 120
+# context_limit = 12000         # default: server n_ctx - 4036 (room for a reply and a tool result)
+# compact_at = 9000             # default: 3/4 of context_limit
+# cloud = false                 # allow asking a cloud advisor (Claude Code, Codex, Antigravity, Copilot); you approve every request
+# cloud_mask = ["mycompany"]    # terms replaced by placeholders before sending (restored in the answer)
+"""
+
+fn user_template() -> str:
+    return """# Agent settings shared by every repo. A repo's .agent/config.toml overrides them, except the ones marked (user only).
+# Unknown keys are rejected.
+
+# server = "http://127.0.0.1:8080"
+# code_mode = true               # `code` tool: several reads/edits per turn; false turns it off everywhere
+# allow = ["git status", "git diff", "git log", "pwd"]   # (user only) commands run without asking
+# accept_all = false             # (user only) run every command without asking; /accept-all toggles
+# OpenAI-compatible server instead of llama-server (gateway, cloud API):
+# server = "http://192.168.0.101:8083"
+# model = "coding"               # model name the server expects, or provider/id from providers.json
+# api_key_env = "MY_GATEWAY_KEY" # (user only) environment variable holding the key (never the key itself)
+# provider = "openai"            # default: "llama" for a 127.0.0.1/localhost server, "openai" otherwise
+# read_only_dirs = ["D:/reference"] # (user only) extra directories the agent may read; writes stay in the project
+# read_all = false               # (user only) permit read commands anywhere on the project drive (still blocks secrets)
+# context_limit = 100000         # set it: an OpenAI-compatible server does not report n_ctx
+# advisor = "auto"               # (user only) auto = first installed of claude, codex, antigravity (agy), copilot
+# advisor_cmd = ["my-cli", "-p"] # (user only) custom advisor command instead (prompt appended)
+# rc_relay = "https://rc.example.com"  # (user only) /rc remote control through your agent-relay
+
+[serve]                         # (user only) used by `agent serve`
+# model = "D:/models/model.gguf"
+# device = "Vulkan1"            # see `llama-server --list-devices`; pick the discrete GPU
+# gpu_layers = 99
+# ctx = 16384
+# parallel = 1
+# flash_attn = true
+# kv_cache = "q8_0"
+# cache_ram_mb = 512            # prompt cache in host RAM (llama.cpp default: 8 GB)
+# mmap = false                  # off: the server keeps about 1 GB RAM instead of the whole model file
+# ctx_checkpoints = 4
+# extra = []                    # raw llama-server arguments
+"""
+
+fn config_file(root: str, user: bool) -> Result[str, str]:
+    let file = path.join(config.user_dir(), "config.toml") if user else path.join(path.join(root, ".agent"), "config.toml")
+    if not fs.exists(file):
+        fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+        fs.write_text(file, user_template() if user else repo_template()).map_err(fn(e): config.error_text(e))?
+    return Ok(file)
+
+fn editor_command(visual: str, plain: str) -> str:
+    for wanted in [visual, plain]:
+        if wanted.trim() != "":
+            return wanted
+    return "nano"
+
+async fn edit_config(root: str, user: bool) -> Result[str, str]:
+    let file = config_file(root, user)?
+    let shown = config.load(root).unwrap_or(config.defaults())
+    while true:
+        let editor = editor_command(os.env("VISUAL").unwrap_or(""), os.env("EDITOR").unwrap_or(""))
+        var how = process.launch()
+        how.stdin = process.Wiring.Inherit
+        how.stdout = process.Wiring.Inherit
+        how.stderr = process.Wiring.Inherit
+        match process.start(shell.bash(shown), ["-c", f"{editor} \"$1\"", "editor", tools.slashes(file)], how):
+            Err(_) => return Err(f"cannot start {editor}")
+            Ok(child) =>
+                let code = await child.wait()
+                child.close()
+                if code != 0:
+                    return Err(f"{editor} exited with {code}")
+        match config.load(root):
+            Ok(_) => return Ok(f"saved {file}")
+            Err(e) =>
+                io.write(f"{e}\nEdit again? [Y/n] ")
+                io.flush()
+                if io.read_line().unwrap_or("n").trim().to_lower() == "n":
+                    return Err(f"config left invalid: {file}")
+    return Err("")
+
+fn changed_files(undo: store.Undo) -> str:
+    var out = terminal.printable(undo.task.split("\n")[0]) + "\n"
+    for (file, before) in undo.files:
+        out += "  " + ("restore " if before.is_some() else "delete ") + terminal.printable(file) + "\n"
+    return out
+
+fn last_change(cfg: config.Config, root: str) -> Result[store.Undo, str]:
+    let db = store.open(cfg.db)?
+    let found = store.last_change(db, root)
+    db.close()
+    return found
+
+fn undo(cfg: config.Config, root: str, yes: bool) -> Result[str, str]:
+    let change = last_change(cfg, root)?
+    io.write(changed_files(change))
+    if not yes:
+        io.write("This overwrites any later changes to these files. Continue? [y/N] ")
+        io.flush()
+        if io.read_line().unwrap_or("").trim().to_lower() != "y":
+            return Ok("nothing changed")
+    store.restore(root, change)?
+    return Ok("restored")
+
+fn model_name(cfg: config.Config) -> str:
+    if cfg.openai:
+        return cfg.named if cfg.named != "" else "(no model configured)"
+    if cfg.serve.model == "":
+        return "(no model configured)"
+    return path.file_name(cfg.serve.model).strip_suffix(".gguf").unwrap_or(path.file_name(cfg.serve.model))
+
+async fn status(cfg: config.Config, as_json: bool) -> bool:
+    let probe = cfg
+    let running = await model.health(probe)
+    let name = cfg.named if cfg.openai else cfg.serve.model
+    if as_json:
+        print(json.to_str(json.obj([("server", ui.text(cfg.server)), ("running", json.Value.Bool(running)), ("model", ui.text(name) if name != "" else json.Value.Null)])))
+    else:
+        print(f"{cfg.server} {"running" if running else "stopped"}  model: {name if name != "" else "(not configured)"}")
+    return running
+
+async fn serve(cfg: config.Config, dry_run: bool, force: bool) -> Result[(), str]:
+    print(server.command(cfg)?.join(" "))
+    if dry_run:
+        return Ok(())
+    let settings = cfg
+    let s = (await server.start(settings, force, fn(n): print(n)))?
+    print(f"ready in {s.ready_ms / 1000}s at {cfg.server} (log: {s.log}). Ctrl+C to stop.")
+    io.flush()
+    let interrupted = rc(false)
+    let hit = interrupted
+    let child = s.child
+    let watcher = stop_on_signal(hit, child)
+    let code = await s.child.wait()
+    s.child.close()
+    if interrupted.get():
+        print("stopped")
+        return Ok(())
+    return Err(f"llama-server stopped ({code}). Last log lines:\n{server.tail(s.log, 15)}")
+
+async fn stop_on_signal(hit: Rc[bool], child: process.Child):
+    await os.interrupt()
+    hit.set(true)
+    child.kill()
+
+async fn check(cfg: config.Config, root: str) -> Result[(), str]:
+    let copy = cfg
+    (await model.wait_ready(copy, 5000))?
+    var other = cfg
+    other.context_limit = 0
+    let n_ctx = await model.server_context(other)
+    print(f"server   {cfg.server} {f"n_ctx={n_ctx}" if not cfg.openai else f"openai-compatible, model {cfg.model}"}")
+    print(f"root     {root}")
+    print(f"config   code_mode={cfg.code_mode} plan={cfg.plan} auto_plan={cfg.auto_plan} repo_map={cfg.repo_map} retrieval={cfg.retrieval} max_turns={cfg.max_turns} cloud={cfg.cloud} accept_all={cfg.accept_all} read_all={cfg.read_all} allow={cfg.allow.join(", ")}")
+    let refused = config.refused_keys(root)?
+    if not refused.is_empty():
+        print(f"WARN     .agent/config.toml sets {refused.join(", ")}: ignored, only the user config may set it")
+    print(f"stack    {project.stacks(root)} | verify {shell.verify_command(cfg, root)} | AGENTS.md {"yes" if project.instructions(root) != "" else "no"}")
+    let (limit, compact) = context.limits(cfg.context_limit, cfg.compact_at, n_ctx)
+    print(f"context  limit {limit}, compact at {compact} tokens")
+    let style = model.acting(cfg.code_mode)
+    if n_ctx > 0 and limit + style.max_tokens.to_int() > n_ctx:
+        print("WARN     context_limit + max_tokens exceeds n_ctx")
+    let system = prompt.system(cfg, root)
+    let (first, second, counted) = (cfg, cfg, system)
+    let prompt_size = (await model.count_tokens(first, counted))?
+    let schema_size = (await model.count_tokens(second, json.to_str(tools.schema(cfg.code_mode))))?
+    print(f"prompt   system {prompt_size} tok, tool schema {schema_size} tok (budget 2000) {"OK" if prompt_size < 2000 else "TOO BIG"}")
+    var reused = 0
+    for turn in range(2):
+        let (settings, halt) = (cfg, stop.fresh())
+        let msgs = [model.Message(role="system", content=system), model.Message(role="user", content="Nothing to do. Call done with summary \"ok\".")]
+        let reply = (await model.chat(settings, msgs, model.acting(cfg.code_mode), halt, model.Watcher(text=fn(_: str): (), reasoning=fn(_: str): ())))?
+        let call = tools.parse(reply.text).map_err(fn(e): f"tool call did not parse ({e}): {reply.text}")?
+        reused = reply.timings.cache_n
+        if turn == 0:
+            print(f"toolcall {tools.name_of(call)} OK ({reply.timings.prompt_n} prompt / {reply.timings.predicted_n} reply tokens)")
+    if cfg.openai:
+        return Ok(())
+    print(f"cache    2nd call reused {reused} prompt tokens {"OK" if reused > 0 else "NOT REUSED"}")
+    return Ok(()) if reused > 0 else Err("prompt cache not reused")
+
+fn json_line() -> json.Value:
+    return json.parse(io.read_line().unwrap_or("")).unwrap_or(json.Value.Null)
+
+fn emit(v: json.Value):
+    io.write(json.to_str(v) + "\n")
+    io.flush()
+
+async fn json_approve(yes: bool, command: str) -> bool:
+    if yes:
+        return true
+    emit(ui.event("approve_request", [("call", agent.call_json("run", command))]))
+    return ui.bool_at(json_line(), "approve")
+
+async fn json_advise(reason: str, text: str, redactions: int, masked: int) -> Option[str]:
+    emit(ui.event("advisor_request", [("reason", ui.text(reason)), ("prompt", ui.text(text)), ("redactions", ui.number(redactions)), ("masked", ui.number(masked))]))
+    let advice = ui.text_at(json_line(), "advice")
+    return Some(advice) if advice != "" else None
+
+fn json_front(yes: bool) -> ui.Ui:
+    return ui.Ui(show=fn(e): emit(e), busy=fn(_): (), answer=fn(_): (), approve=fn(command): json_approve(yes, command), advise=fn(q): json_advise(q.reason, q.text, q.redactions, q.masked.len()))

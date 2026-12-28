@@ -1,0 +1,334 @@
+import agent
+import config
+import edit
+import model
+import project
+import shell
+import stop
+import tools
+import ui
+import std.fs
+import std.io
+import std.json
+import std.os
+import std.path
+import std.process
+import std.task
+import std.time
+import std.toml
+
+struct Task:
+    prompt: str
+    check: str
+    source: str
+    target: list[str]
+
+struct Args:
+    tasks: str
+    only: str
+    server: str
+    retrieval: str
+    label: str
+    out: str
+    lessons: str
+    max_turns: int
+    repeat: int
+    flags: list[str]
+
+struct Seen:
+    turns: int
+    prompt: int
+    cached: int
+    generated: int
+    searches: int
+    empty: int
+    touched: list[str]
+    reached: int
+
+struct Totals:
+    runs: int
+    passed: int
+    not_found: int
+    searches: int
+    empty: int
+    reached: list[int]
+
+fn usage() -> str:
+    return """Run the agent on eval tasks and grade the results
+
+  --tasks DIR          default eval/tasks
+  --only TEXT          only tasks whose name contains this
+  --repeat N           runs per task, default 1
+  --server URL         default: the server of your own agent config
+  --retrieval MODE     off (default), on or auto
+  --max-turns N        override max_turns
+  --label TEXT         stored with the results
+  --lessons FILE       copied to each run as .agent/lessons.md
+  --out FILE           default eval/results.jsonl
+  --plan --no-auto-plan --no-repo-map --no-code-mode
+  --sanity             only check the graders (no model needed)"""
+
+fn read_args(words: list[str]) -> Result[Args, str]:
+    var out = Args(tasks="eval/tasks", only="", server="", retrieval="off", label="", out="eval/results.jsonl", lessons="", max_turns=0, repeat=1, flags=[])
+    var i = 0
+    while i < words.len():
+        let name = words[i]
+        i += 1
+        if ["--plan", "--no-auto-plan", "--no-repo-map", "--no-code-mode", "--sanity", "--help"].contains(name):
+            out.flags.push(name)
+            continue
+        if i >= words.len():
+            return Err(f"unknown option or missing value: {name}")
+        let value = words[i]
+        i += 1
+        match name:
+            "--tasks" => out.tasks = value
+            "--only" => out.only = value
+            "--server" => out.server = value
+            "--label" => out.label = value
+            "--lessons" => out.lessons = value
+            "--out" => out.out = value
+            "--retrieval" =>
+                if not ["off", "on", "auto"].contains(value):
+                    return Err("--retrieval must be off, on or auto")
+                out.retrieval = value
+            "--max-turns" => out.max_turns = count_of(name, value)?
+            "--repeat" => out.repeat = count_of(name, value)?
+            _ => return Err(f"unknown option: {name}")
+    return Ok(out)
+
+fn count_of(name: str, value: str) -> Result[int, str]:
+    let n = value.parse_int().unwrap_or(0)
+    return Ok(n) if n > 0 and n <= 100000 else Err(f"{name} must be a positive number")
+
+fn task_in(text: str) -> Result[Task, str]:
+    let t = toml.parse(text).map_err(fn(e): toml.describe(e))?
+    let word = fn(key: str): toml.get_str(t, key).unwrap_or("")
+    let task = Task(prompt=word("prompt"), check=word("check"), source=word("source"), target=config.text_list(t, "target", [])?)
+    return Ok(task) if task.prompt != "" and task.check != "" else Err("needs prompt and check")
+
+fn read_task(dir: str) -> Result[Task, str]:
+    let file = path.join(dir, "task.toml")
+    return task_in(fs.read_text(file).map_err(fn(e): config.error_text(e))?).map_err(fn(e): f"{file}: {e}")
+
+fn norm(file: str) -> str:
+    let clean = file.replace("\\", "/").to_lower()
+    return clean.strip_prefix("./").unwrap_or(clean)
+
+fn copy_dir(from: str, to: str) -> Result[(), fs.Error]:
+    fs.create_dir_all(to)?
+    for e in fs.entries(from)?:
+        if ["target", "build", ".git", "node_modules", "eval"].contains(e.name):
+            continue
+        match e.kind:
+            fs.Kind.Dir => copy_dir(path.join(from, e.name), path.join(to, e.name))?
+            fs.Kind.File => fs.write_bytes(path.join(to, e.name), fs.read_bytes(path.join(from, e.name))?)?
+            _ => pass
+    return Ok(())
+
+fn unseen() -> Seen:
+    return Seen(turns=0, prompt=0, cached=0, generated=0, searches=0, empty=0, touched=[], reached=0)
+
+fn note(s: Seen, e: json.Value, targets: list[str]) -> Seen:
+    var out = s
+    match ui.text_at(e, "kind"):
+        "llm" =>
+            let t = json.get(e, "timings").unwrap_or(json.Value.Null)
+            out.turns += 1
+            out.prompt += ui.int_at(t, "prompt_n")
+            out.cached += ui.int_at(t, "cache_n")
+            out.generated += ui.int_at(t, "predicted_n")
+        "tool_call" =>
+            let call = json.get(e, "call").unwrap_or(json.Value.Null)
+            let file = norm(ui.text_at(json.get(call, "args").unwrap_or(json.Value.Null), "path"))
+            if file != "" and ["read_file", "edit"].contains(ui.text_at(call, "tool")):
+                out.touched.push(file)
+                if out.reached == 0 and targets.contains(file):
+                    out.reached = out.turns
+        "tool_result" =>
+            if ui.text_at(e, "tool") == "search":
+                let text = ui.text_at(e, "text")
+                out.searches += 1
+                out.empty += 1 if text.starts_with("no matches") or text.starts_with("glob ") else 0
+        _ => pass
+    return out
+
+async fn never() -> bool:
+    return false
+
+async fn nothing() -> Option[str]:
+    return None
+
+fn recorder(seen: Rc[Seen], targets: list[str]) -> ui.Ui:
+    return ui.Ui(show=fn(e): seen.set(note(seen.get(), e, targets)), busy=fn(_): (), answer=fn(_): (), approve=fn(_): never(), advise=fn(_): nothing())
+
+fn yes_no(b: bool) -> str:
+    return "yes" if b else "no"
+
+fn percent(part: int, whole: int) -> int:
+    requires part >= 0 and part <= whole and whole <= 1000000000
+    ensures result >= 0 and result <= 100
+    if whole == 0:
+        return 0
+    return part * 100 / whole
+
+fn wide(s: str, n: int) -> str:
+    return " ".repeat(n - s.len()) + s if s.len() < n else s
+
+fn named(s: str) -> str:
+    return s + " ".repeat(24 - s.len()) if s.len() < 24 else s
+
+fn graded(cfg: config.Config, root: str, command: str) -> task.Task[Result[shell.Ran, str]]:
+    return grade(cfg, root, command)
+
+async fn grade(cfg: config.Config, root: str, command: str) -> Result[shell.Ran, str]:
+    var limits = cfg
+    limits.run_timeout_secs = 300
+    return await shell.run(limits, root, command, stop.fresh())
+
+async fn sane(a: Args, name: str, work: str) -> Result[bool, str]:
+    let dir = path.join(a.tasks, name)
+    let t = read_task(dir)?
+    let root = path.join(work, f"{name}-sanity-{time.unix_ms()}")
+    copy_dir(path.join(dir, t.source if t.source != "" else "repo"), root).map_err(fn(e): config.error_text(e))?
+    let cfg = config.defaults()
+    let before = (await graded(cfg, root, t.check))?
+    let fails = not before.ok and not before.text.contains("command not found")
+    var solution = "no solution/"
+    var ok = fails
+    if fs.is_dir(path.join(dir, "solution")):
+        copy_dir(path.join(dir, "solution"), root).map_err(fn(e): config.error_text(e))?
+        let after = (await graded(cfg, root, t.check))?
+        solution = "passes on solution" if after.ok else "FAILS on solution"
+        ok = ok and after.ok
+        if not after.ok:
+            print(after.text)
+    print(f"{named(name)} {"fails on unsolved repo" if fails else "BAD: passes on unsolved repo"} | {solution}")
+    if not fails:
+        print(before.text)
+    return Ok(ok)
+
+fn settings(a: Args, root: str, work: str) -> Result[config.Config, str]:
+    var cfg = config.load(root)?
+    cfg.server = config.base_url(a.server) if a.server != "" else cfg.server
+    if a.server != "":
+        cfg.api_key = None
+        cfg.openai = false
+    cfg.accept_all = false
+    if not cfg.openai:
+        cfg.context_limit = 0
+        cfg.compact_at = 0
+    cfg.plan = a.flags.contains("--plan")
+    cfg.auto_plan = not a.flags.contains("--no-auto-plan")
+    cfg.repo_map = not a.flags.contains("--no-repo-map")
+    cfg.code_mode = not a.flags.contains("--no-code-mode")
+    cfg.retrieval = a.retrieval
+    cfg.db = path.join(work, "eval.db")
+    cfg.max_turns = a.max_turns if a.max_turns > 0 else cfg.max_turns
+    return Ok(cfg)
+
+async fn solve(a: Args, name: str, work: str, started: int, turn: int, sum: Totals) -> Result[Totals, str]:
+    let dir = path.join(a.tasks, name)
+    let t = read_task(dir)?
+    let root = path.join(work, f"{name}-{started}-{turn}")
+    copy_dir(path.join(dir, t.source if t.source != "" else "repo"), root).map_err(fn(e): config.error_text(e))?
+    fs.create_dir_all(path.join(root, ".agent")).map_err(fn(e): config.error_text(e))?
+    if a.lessons != "":
+        fs.write_text(path.join(root, ".agent/lessons.md"), fs.read_text(a.lessons).map_err(fn(e): config.error_text(e))?).map_err(fn(e): config.error_text(e))?
+    let cfg = settings(a, root, work)?
+    let targets = t.target.map(fn(f): norm(f))
+    let seen = rc(unseen())
+    let (kept, wanted) = (seen, targets)
+    let since = time.now_ms()
+    let (rules, place) = (cfg, root)
+    let finished = await agent.ask(rules, place, [], t.prompt, recorder(kept, wanted), stop.fresh())
+    let secs = (time.now_ms() - since).to_float() / 1000.0
+    let result = await graded(cfg, root, t.check)
+    let solved = result.map(fn(r): r.ok).unwrap_or(false)
+    let s = seen.get()
+    let found = targets.any(fn(f): s.touched.contains(f))
+    var outcome = "cancelled"
+    match finished.outcome:
+        agent.Outcome.Done(_) => outcome = "done"
+        agent.Outcome.Failed(why) => outcome = "failed: " + tools.cut(why, 60)
+        agent.Outcome.Cancelled => pass
+    print(f"{named(name)} {wide(yes_no(solved), 4)} {wide("-" if targets.is_empty() else yes_no(found), 5)} {wide(f"{s.turns}", 5)} {wide(f"{s.prompt}", 7)} {wide(f"{s.cached}", 7)} {wide(f"{s.generated}", 6)} {wide(f"{secs:.1}", 7)}  {outcome}")
+    io.flush()
+    let row = json.obj([
+        ("ts", ui.number(started / 1000)), ("label", ui.text(a.label)), ("plan", ui.flag(cfg.plan)), ("code_mode", ui.flag(cfg.code_mode)), ("task", ui.text(name)), ("pass", ui.flag(solved)),
+        ("outcome", ui.text(outcome)), ("turns", ui.number(s.turns)), ("prompt_tokens", ui.number(s.prompt)), ("cached_tokens", ui.number(s.cached)), ("gen_tokens", ui.number(s.generated)),
+        ("secs", json.Value.Num(secs)), ("found", json.Value.Null if targets.is_empty() else ui.flag(found)), ("searches", ui.number(s.searches)), ("empty_searches", ui.number(s.empty)),
+        ("turns_to_found", ui.number(s.reached) if s.reached > 0 else json.Value.Null)
+    ])
+    fs.append_text(a.out, json.to_str(row) + "\n").map_err(fn(e): config.error_text(e))?
+    var all = sum
+    all.runs += 1
+    all.passed += 1 if solved else 0
+    all.not_found += 1 if not solved and not targets.is_empty() and not found else 0
+    all.searches += s.searches
+    all.empty += s.empty
+    if s.reached > 0:
+        all.reached.push(s.reached)
+    return Ok(all)
+
+fn summary(t: Totals) -> str:
+    var out = f"\npassed {t.passed}/{t.runs} ({percent(t.passed, t.runs)}%)"
+    if t.runs > t.passed:
+        out += f"\nfailures where the target file was never read or edited (code not found): {t.not_found}/{t.runs - t.passed}"
+    var turns = t.reached
+    turns.sort()
+    let median = "-" if turns.is_empty() else f"{turns[turns.len() / 2]}"
+    return out + f"\nempty searches {t.empty}/{t.searches} ({percent(t.empty, t.searches)}%); median turns to a target file {median} ({turns.len()} of {t.runs} runs reached one)"
+
+async fn evaluate(a: Args, work: str) -> Result[(), str]:
+    let found = fs.list_dir(a.tasks).map_err(fn(_): f"no tasks folder {a.tasks}")?
+    let names = found.filter(fn(n): fs.exists(path.join(path.join(a.tasks, n), "task.toml")) and n.contains(a.only))
+    if names.is_empty():
+        return Err("no task matches")
+    fs.create_dir_all(work).map_err(fn(e): config.error_text(e))?
+    if a.flags.contains("--sanity"):
+        var bad = 0
+        for name in names:
+            let same = a
+            let place = work
+            if not (await sane(same, name, place))?:
+                bad += 1
+        return Ok(()) if bad == 0 else Err(f"{bad} task(s) have a broken grader")
+    let probe = settings(a, a.tasks, work)?
+    (await model.wait_ready(probe, 10000))?
+    print(f"{named("task")} pass found turns  prompt  cached    gen    secs  outcome")
+    let started = time.unix_ms()
+    var sum = Totals(runs=0, passed=0, not_found=0, searches=0, empty=0, reached=[])
+    for name in names:
+        for turn in range(a.repeat):
+            let (same, place, so_far, task_name) = (a, work, sum, name)
+            sum = (await solve(same, task_name, place, started, turn, so_far))?
+    print(summary(sum))
+    return Ok(())
+
+fn quit(text: str, code: int):
+    io.eprint(text)
+    os.exit(code)
+
+async fn main():
+    match read_args(os.args()):
+        Err(e) => quit(f"error: {e}\n\n{usage()}", 2)
+        Ok(a) =>
+            if a.flags.contains("--help"):
+                print(usage())
+                return
+            let work = path.join(os.temp_dir(), "agent-eval")
+            let shared = path.join(work, "cargo-target")
+            if os.env("CARGO_TARGET_DIR") != Some(shared):
+                var how = process.launch()
+                how.env = {"CARGO_TARGET_DIR": shared, "CARGO_BUILD_JOBS": os.env("CARGO_BUILD_JOBS").unwrap_or("4")}
+                how.stdout = process.Wiring.Inherit
+                how.stderr = process.Wiring.Inherit
+                match process.start(os.exe_path(), os.args(), how):
+                    Err(_) => quit("error: cannot start the eval process", 1)
+                    Ok(child) =>
+                        let code = await child.wait()
+                        os.exit(code)
+            match await evaluate(a, work):
+                Err(e) => quit(f"error: {e}", 1)
+                Ok(_) => pass

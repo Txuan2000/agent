@@ -1,0 +1,311 @@
+import std.fs
+import std.json
+import std.os
+import std.path
+import std.toml
+
+struct Serve:
+    bin: str
+    model: str
+    device: str
+    gpu_layers: int
+    ctx: int
+    parallel: int
+    flash_attn: bool
+    kv_cache: str
+    cache_ram_mb: int
+    mmap: bool
+    ctx_checkpoints: int
+    extra: list[str]
+
+struct Config:
+    server: str
+    model: str
+    api_key: Option[str]
+    openai: bool
+    max_turns: int
+    db: str
+    allow: list[str]
+    accept_all: bool
+    bash: str
+    run_timeout_secs: int
+    verify: Option[str]
+    verify_asks: bool
+    max_verify_attempts: int
+    context_limit: int
+    compact_at: int
+    repo_map: bool
+    code_mode: bool
+    plan: bool
+    auto_plan: bool
+    retrieval: str
+    read_only_dirs: list[str]
+    read_all: bool
+    cloud: bool
+    cloud_mask: list[str]
+    advisor: str
+    advisor_cmd: list[str]
+    rc_relay: str
+    rc_stun: list[str]
+    named: str
+    serve: Serve
+
+fn defaults() -> Config:
+    return Config(server="http://127.0.0.1:8080", model="", api_key=None, openai=false, max_turns=25, db=path.join(user_dir(), "agent.db"), allow=["git status", "git diff", "git log", "pwd"], accept_all=false, bash="", run_timeout_secs=120, verify=None, verify_asks=false, max_verify_attempts=3, context_limit=0, compact_at=0, repo_map=true, code_mode=true, plan=false, auto_plan=true, retrieval="auto", read_only_dirs=[], read_all=false, cloud=false, cloud_mask=[], advisor="auto", advisor_cmd=[], rc_relay="", rc_stun=[], named="", serve=default_serve())
+
+fn default_serve() -> Serve:
+    return Serve(bin="llama-server", model="", device="", gpu_layers=99, ctx=16384, parallel=1, flash_attn=true, kv_cache="q8_0", cache_ram_mb=512, mmap=false, ctx_checkpoints=4, extra=[])
+
+fn known_keys() -> list[str]:
+    return ["server", "provider", "model", "api_key_env", "verify", "plan", "auto_plan", "allow", "read_only_dirs", "read_all", "max_turns", "max_verify_attempts", "run_timeout_secs", "context_limit", "compact_at", "bash", "repo_map", "code_mode", "accept_all", "retrieval", "serve", "cloud", "cloud_mask", "rc_relay", "rc_stun", "advisor", "advisor_cmd"]
+
+fn serve_keys() -> list[str]:
+    return ["bin", "model", "device", "gpu_layers", "ctx", "parallel", "flash_attn", "kv_cache", "cache_ram_mb", "mmap", "ctx_checkpoints", "extra"]
+
+fn repo_keys() -> list[str]:
+    return ["server", "provider", "model", "verify", "plan", "auto_plan", "max_turns", "max_verify_attempts", "run_timeout_secs", "context_limit", "compact_at", "repo_map", "code_mode", "retrieval", "cloud", "cloud_mask"]
+
+fn trusted_only_with_own_server() -> list[str]:
+    return ["read_only_dirs", "read_all", "accept_all"]
+
+fn error_text(e: fs.Error) -> str:
+    match e:
+        fs.Error.NotFound(p) => return f"{p} not found"
+        fs.Error.Io(m) => return m
+
+fn find_root(start: str) -> str:
+    var dir = start
+    while dir != "":
+        if fs.is_dir(path.join(dir, ".agent")) or fs.exists(path.join(dir, ".git")):
+            return dir
+        let up = path.parent(dir)
+        if up == dir:
+            break
+        dir = up
+    return start
+
+fn user_dir() -> str:
+    return path.join(os.env("LOCALAPPDATA").unwrap_or(os.temp_dir()), "agent")
+
+fn read_optional(file: str) -> Result[str, str]:
+    if not fs.exists(file):
+        return Ok("")
+    return fs.read_text(file).map_err(fn(e): error_text(e))
+
+fn read_table(file: str) -> Result[dict[str, toml.Value], str]:
+    match toml.parse(read_optional(file)?):
+        Err(e) => return Err(f"invalid {file}: {toml.describe(e)}")
+        Ok(toml.Value.Table(t)) => return Ok(t)
+        Ok(_) => return Ok({})
+
+fn server_in(t: dict[str, toml.Value]) -> str:
+    return base_url(toml.get_str(toml.Value.Table(t), "server").unwrap_or(defaults().server))
+
+fn joined_lists(a: toml.Value, b: toml.Value) -> toml.Value:
+    match (a, b):
+        (toml.Value.Arr(first), toml.Value.Arr(second)) =>
+            var all = first
+            all.extend(second)
+            return toml.Value.Arr(all)
+        _ => return b
+
+fn overlay(user: dict[str, toml.Value], repo: dict[str, toml.Value]) -> dict[str, toml.Value]:
+    var out = user
+    if repo.contains("server") and server_in(repo) != server_in(user):
+        let dropped = out.remove("api_key_env")
+        if not is_loopback(server_in(repo)):
+            for key in trusted_only_with_own_server():
+                let withheld = out.remove(key)
+    for key in repo:
+        if not repo_keys().contains(key):
+            continue
+        out[key] = joined_lists(user[key], repo[key]) if key == "cloud_mask" and user.contains(key) else repo[key]
+    return out
+
+fn dotenv_value(text: str, name: str) -> Option[str]:
+    for raw in text.lines():
+        let trimmed = raw.trim()
+        let line = trimmed.strip_prefix("export ").unwrap_or(trimmed)
+        let eq = line.find("=").unwrap_or(-1)
+        if eq < 0 or line.slice(0, eq).trim() != name:
+            continue
+        var value = line.slice(eq + 1, line.len()).trim()
+        var quoted = false
+        for q in ["\"", "'"]:
+            if value.len() >= 2 and value.starts_with(q) and value.ends_with(q):
+                value = value.slice(1, value.len() - 1)
+                quoted = true
+                break
+        if not quoted:
+            value = value.split(" #")[0].trim()
+        if value != "":
+            return Some(value)
+    return None
+
+fn key_named(name: str) -> Result[Option[str], str]:
+    if name == "":
+        return Ok(None)
+    let from_env = os.env(name).unwrap_or("").trim()
+    if from_env != "":
+        return Ok(Some(from_env))
+    let file = path.join(user_dir(), ".env")
+    match dotenv_value(read_optional(file)?, name):
+        Some(v) => return Ok(Some(v))
+        None => return Err(f"{name} (api_key_env) is neither an environment variable nor set in {file}")
+
+fn is_loopback(url: str) -> bool:
+    let parts = url.split("://")
+    let authority = parts[parts.len() - 1].split("/")[0]
+    if authority.contains("@") or authority.contains("\\"):
+        return false
+    if authority.starts_with("["):
+        return authority.starts_with("[::1]")
+    return ["127.0.0.1", "localhost"].contains(authority.split(":")[0])
+
+fn base_url(url: str) -> str:
+    var out = url
+    while out.ends_with("/"):
+        out = out.slice(0, out.len() - 1)
+    return out.strip_suffix("/v1").unwrap_or(out)
+
+fn text_at(v: json.Value, key: str) -> str:
+    return json.get(v, key).and_then(fn(x): json.as_str(x)).unwrap_or("")
+
+fn items_at(v: json.Value, key: str) -> list[json.Value]:
+    match json.get(v, key):
+        Some(json.Value.Arr(items)) => return items
+        _ => return []
+
+fn find_provider(providers: json.Value, name: str) -> Option[(json.Value, str)]:
+    var hits: list[(json.Value, str)] = []
+    for m in items_at(providers, "models"):
+        let id = text_at(m, "id")
+        let owner = text_at(m, "provider")
+        if name != id and name != f"{owner}/{id}":
+            continue
+        for p in items_at(providers, "providers"):
+            if text_at(p, "name") == owner:
+                hits.push((p, id))
+    if hits.len() != 1:
+        return None
+    return Some(hits[0])
+
+fn bounded(table: toml.Value, key: str, other: int, highest: int) -> int:
+    let n = toml.get_int(table, key).unwrap_or(other)
+    return n if n >= 1 and n <= highest else other
+
+fn unknown_key(t: dict[str, toml.Value], known: list[str]) -> Result[(), str]:
+    for key in t:
+        if not known.contains(key):
+            return Err(f"unknown setting `{key}`")
+    return Ok(())
+
+fn text_list(table: toml.Value, key: str, other: list[str]) -> Result[list[str], str]:
+    match toml.get(table, key):
+        None => return Ok(other)
+        Some(toml.Value.Arr(_)) => pass
+        Some(_) => return Err(f"`{key}` must be a list of texts")
+    var out: list[str] = []
+    for v in toml.get_list(table, key):
+        match v:
+            toml.Value.Str(s) => out.push(s)
+            _ => return Err(f"`{key}` must be a list of texts")
+    return Ok(out)
+
+fn serve_of(table: toml.Value) -> Result[Serve, str]:
+    var s = default_serve()
+    match toml.get(table, "serve"):
+        None => return Ok(s)
+        Some(toml.Value.Table(t)) => unknown_key(t, serve_keys()).map_err(fn(e): f"[serve]: {e}")?
+        Some(_) => return Err("`serve` must be a table")
+    s.bin = toml.get_str(table, "serve.bin").unwrap_or(s.bin)
+    s.model = toml.get_str(table, "serve.model").unwrap_or("")
+    s.device = toml.get_str(table, "serve.device").unwrap_or("")
+    s.gpu_layers = toml.get_int(table, "serve.gpu_layers").unwrap_or(s.gpu_layers)
+    s.ctx = toml.get_int(table, "serve.ctx").unwrap_or(s.ctx)
+    s.parallel = toml.get_int(table, "serve.parallel").unwrap_or(s.parallel)
+    s.flash_attn = toml.get_bool(table, "serve.flash_attn").unwrap_or(true)
+    s.kv_cache = toml.get_str(table, "serve.kv_cache").unwrap_or(s.kv_cache)
+    s.cache_ram_mb = toml.get_int(table, "serve.cache_ram_mb").unwrap_or(s.cache_ram_mb)
+    s.mmap = toml.get_bool(table, "serve.mmap").unwrap_or(false)
+    s.ctx_checkpoints = toml.get_int(table, "serve.ctx_checkpoints").unwrap_or(s.ctx_checkpoints)
+    s.extra = text_list(table, "serve.extra", [])?
+    return Ok(s)
+
+fn load_providers() -> json.Value:
+    return json.parse(read_optional(path.join(user_dir(), "providers.json")).unwrap_or("")).unwrap_or(json.Value.Null)
+
+fn provider_models(providers: json.Value) -> list[str]:
+    let names = items_at(providers, "models").map(fn(m): f"{text_at(m, "provider")}/{text_at(m, "id")}")
+    return names.filter(fn(n): find_provider(providers, n).is_some())
+
+fn with_provider(old: Config, found: (json.Value, str), named: str) -> Result[Config, str]:
+    var cfg = old
+    let token = text_at(found.0, "bearerToken")
+    cfg.api_key = Some(token)
+    if token == "":
+        cfg.api_key = key_named(text_at(found.0, "apiKeyEnv"))?
+    cfg.server = base_url(text_at(found.0, "baseUrl"))
+    cfg.model = found.1
+    cfg.named = named
+    cfg.openai = true
+    return Ok(cfg)
+
+fn resolve(t: dict[str, toml.Value], providers: json.Value) -> Result[Config, str]:
+    unknown_key(t, known_keys())?
+    let table = toml.Value.Table(t)
+    var cfg = defaults()
+    cfg.code_mode = toml.get_bool(table, "code_mode").unwrap_or(true)
+    cfg.plan = toml.get_bool(table, "plan").unwrap_or(false)
+    cfg.auto_plan = toml.get_bool(table, "auto_plan").unwrap_or(true)
+    cfg.retrieval = toml.get_str(table, "retrieval").unwrap_or("auto")
+    if not ["off", "on", "auto"].contains(cfg.retrieval):
+        return Err("`retrieval` must be \"off\", \"on\" or \"auto\"")
+    cfg.read_only_dirs = text_list(table, "read_only_dirs", [])?
+    cfg.read_all = toml.get_bool(table, "read_all").unwrap_or(false)
+    cfg.cloud = toml.get_bool(table, "cloud").unwrap_or(false)
+    cfg.cloud_mask = text_list(table, "cloud_mask", [])?
+    cfg.advisor = toml.get_str(table, "advisor").unwrap_or("auto")
+    cfg.advisor_cmd = text_list(table, "advisor_cmd", [])?
+    cfg.rc_relay = toml.get_str(table, "rc_relay").unwrap_or("")
+    cfg.rc_stun = text_list(table, "rc_stun", [])?
+    cfg.serve = serve_of(table)?
+    cfg.model = toml.get_str(table, "model").unwrap_or("")
+    cfg.max_turns = bounded(table, "max_turns", cfg.max_turns, 1000)
+    cfg.run_timeout_secs = bounded(table, "run_timeout_secs", cfg.run_timeout_secs, 86400)
+    cfg.max_verify_attempts = bounded(table, "max_verify_attempts", cfg.max_verify_attempts, 100)
+    cfg.context_limit = bounded(table, "context_limit", 0, 1000000000)
+    cfg.compact_at = bounded(table, "compact_at", 0, 1000000000)
+    cfg.repo_map = toml.get_bool(table, "repo_map").unwrap_or(true)
+    cfg.accept_all = toml.get_bool(table, "accept_all").unwrap_or(false)
+    cfg.bash = toml.get_str(table, "bash").unwrap_or("")
+    cfg.verify = toml.get_str(table, "verify")
+    cfg.allow = text_list(table, "allow", cfg.allow)?
+    cfg.named = cfg.model
+    match find_provider(providers, cfg.model):
+        Some(found) => cfg = with_provider(cfg, found, cfg.named)?
+        None =>
+            cfg.server = base_url(toml.get_str(table, "server").unwrap_or(cfg.server))
+            if not cfg.server.starts_with("http://") and not cfg.server.starts_with("https://"):
+                return Err("`server` must start with http:// or https://")
+            if cfg.server.split("://")[1].split("/")[0].contains("@"):
+                return Err("`server` must not contain a user name or password")
+            cfg.openai = not is_loopback(cfg.server)
+            match toml.get_str(table, "provider"):
+                Some(p) => cfg.openai = p == "openai"
+                None => pass
+            if cfg.openai:
+                cfg.api_key = key_named(toml.get_str(table, "api_key_env").unwrap_or(""))?
+    return Ok(cfg)
+
+fn refused_keys(root: str) -> Result[list[str], str]:
+    let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
+    return Ok(known_keys().filter(fn(k): repo.contains(k) and not repo_keys().contains(k)))
+
+fn load(root: str) -> Result[Config, str]:
+    let user = read_table(path.join(user_dir(), "config.toml"))?
+    let repo = read_table(path.join(path.join(root, ".agent"), "config.toml"))?
+    unknown_key(repo, known_keys())?
+    var cfg = resolve(overlay(user, repo), load_providers())?
+    cfg.verify_asks = repo.contains("verify")
+    return Ok(cfg)

@@ -1,4 +1,4 @@
-/target
+/dg/build
 *.db
 *.db-wal
 *.db-shm

@@ -1,18 +1,25 @@
 # Local coding agent
 
-Coding agent in Rust on a local model served by llama-server.
+Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.3.
 
 ## Install
 
 ```
-cargo install --path crates/cli --locked     # puts `agent` in ~/.cargo/bin; rerun after every change
+make install     # builds dg/ and copies agent.exe to ~/.cargo/bin; rerun after every change
 ```
 
 ## Make (Windows)
 
-`make help` lists the targets: `install`, `check`, `test`, `eval`, `relay`, `relay-run`, `pi` (static aarch64
-relay + relay.yml via WSL), `android` (`RELAY_HOST=… LAN_HOSTS=…`), `android-install DEVICE=ip:port`, `prune`,
-`clean`. Recipes run in PowerShell; the Pi build runs in WSL.
+`make help` lists the targets: `build`, `install`, `check`, `test`, `verify`, `eval`, `relay`, `relay-run`, `pi` (arm64
+relay, web page and relay.yml), `android` (`RELAY_HOST=… LAN_HOSTS=…`), `android-install DEVICE=ip:port`, `clean`.
+Recipes run in PowerShell. Without make, in `dg/`:
+
+```
+dg build --release                                       # build/windows-x64/agent.exe
+dg build src/relay_main.dg --release -o relay.exe        # add --target linux-arm64 for a Raspberry Pi
+dg test src/tests.dg
+dg verify src/main.dg                                    # proves the functions that carry requires/ensures/invariant
+```
 
 ## Interactive console
 
@@ -24,8 +31,8 @@ Like Claude Code: type a task, follow up in the same conversation (prompt cache 
 `/serve` `/stop` `/status` `/config [user]` `/undo` `/plan on|off|auto` `/clear` `/help` `/exit`. If the model server is
 not running you are asked to start it; a server started here stops when you exit. Ctrl+C cancels the
 running task only. End a line with `\` to continue on the next line. ↑/↓ recall earlier prompts (saved in
-`%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; in Git Bash the console reruns itself under the
-bundled `winpty` to get this (`AGENT_NO_WINPTY=1` disables it). A spinner shows while the model thinks or a
+`%LOCALAPPDATA%\agent\history.txt`), Ctrl+R searches them; Git Bash's own window (mintty) only gets a
+plain mode, so use Windows Terminal. A spinner shows while the model thinks or a
 command runs. Long conversations are summarised automatically at `compact_at` tokens.
 
 ## Asking a cloud advisor (optional, off by default)
@@ -71,16 +78,25 @@ and the answer, approve commands and cloud questions, stop the task, switch the 
 - **No open port on your computer.** The agent connects out to an `agent-relay` you host (e.g. on a
   Raspberry Pi behind Cloudflare Tunnel). Phone and agent then open a **WebRTC data channel** (direct P2P;
   STUN: `rc_stun`); when NAT blocks it, messages go through the relay **encrypted end to end**
-  (AES-256-GCM, key from the session token), so the relay only forwards ciphertext.
+  (AES-256-GCM, key from the session token), so the relay only forwards ciphertext. The WebRTC offer and answer are
+  encrypted the same way, and a message that arrives twice is ignored.
+- **The relay checks who joins.** The first agent in a room owns it with a random key; nobody else can take its place,
+  also for 10 minutes after it disconnects. A phone must prove that it has the token. Malformed messages end the
+  connection. An unused QR code expires after 10 minutes.
 - **A new token per `/rc`.** It lives only in the link's `#fragment` (never sent to a server) and in the QR
   code shown on the computer; the relay room is `sha256(token)`. Anyone with the link controls the session
   until `/rc stop`.
+- **What this does not cover:** the relay also serves the page, so a relay you do not control could serve a changed page
+  that steals the token. On plain HTTP (LAN) anyone on the network path can do the same: use HTTPS outside a network you
+  trust. A relay can also hold back a message and deliver it later.
+- **Update the relay together with the agent.** This agent works with an older relay (through the relay only, no P2P);
+  this relay refuses older agents.
 - Set the relay once: `rc_relay = "https://rc.example.com"` (`agent config --user`), or `/rc <url>`.
   `AGENT_RC_NO_BROWSER=1` skips opening the QR page.
 
-**Relay on a Pi** (`deploy/relay/`): `./deploy/relay/build-pi.sh` (WSL/Linux: one ~0.9 MB static aarch64
-binary; nothing else needed on the Pi: no glibc version, Python or Node), next to `relay.yml` in
-`deploy/relay/out/`. Copy that folder to the Pi and run `agent-relay` from it with your own service tooling.
+**Relay on a Pi** (`deploy/relay/`): `make pi` cross-compiles from Windows and fills `deploy/relay/out/` with one arm64
+binary, `relay.yml` and the `web/` folder of the phone page. Copy that folder to the Pi and run `agent-relay` from it with
+your own service tooling (64-bit Raspberry Pi OS; `chmod +x agent-relay` after copying); `server.web` in `relay.yml` names another page folder.
 `relay.yml` works like dng-ai-gateway's `gateway.yml`: `server.addr` (default `0.0.0.0:8084`), limits, and
 `android.sha256_cert_fingerprints` (printed by `android/build.sh`, so QR links open the app directly);
 strings may use `${NAME:-default}`, filled from the environment or a `.env` beside it. Put any HTTPS
@@ -93,7 +109,7 @@ entrance you like in front of it (WebSockets must pass through).
 **On the LAN** (no Cloudflare needed): the relay listens on `0.0.0.0:8084`; run `/rc http://<relay-lan-ip>:8084`
 and scan the QR code. Build the app with that host so the link opens in it and plain HTTP is allowed to it
 only: `LAN_HOSTS=192.168.0.104,192.168.0.101 RELAY_HOST=rc.example.com ./android/build.sh`. Without
-WebCrypto (plain HTTP), the page uses `jscrypto.js` (checked against WebCrypto: `node crates/relay/web/jscrypto.test.mjs`).
+WebCrypto (plain HTTP), the page uses `jscrypto.js` (checked against WebCrypto: `node dg/web/jscrypto.test.mjs`).
 
 ## Run the model
 
@@ -147,22 +163,30 @@ editor closes the config is validated and reopened if it is invalid. In VS Code:
 ## CLI
 
 ```
-cargo build --release
-target/release/agent check                     # server, prompt size, tool calls, prompt cache
-target/release/agent run "fix the bug in X"    # asks before running commands not on the allow list
-target/release/agent run "..." --plan          # planning turn first (did not help in eval)
-target/release/agent undo                      # restore files changed by the last session
+agent check                     # server, prompt size, tool calls, prompt cache
+agent run "fix the bug in X"    # asks before running commands not on the allow list
+agent run "..." --plan          # planning turn first (did not help in eval)
+agent undo                      # restore files changed by the last session
 ```
 
 **Accept-all**: `/accept-all on|off` in the REPL, `agent run --accept-all` (same as `--yes`), or
 `accept_all = true` in the user config runs every command without asking (phone approvals too).
 Only the user config can set it: a repo's `.agent/config.toml` cannot.
 
+A repo's own config may set only the keys listed below; every other setting is ignored, and `agent check` names it. So a
+repo cannot set the API key, the advisor command, the allowed commands, the programs to start (`[serve]`) or the relay.
+It can name another model server: your API key is then not sent there, and if that server is not on this computer, your
+`accept_all`, `read_all` and `read_only_dirs` do not apply in that repo. `cloud_mask` is added to yours. A `verify`
+command from the repo, or an `npm`/`npx` one that was detected, asks before it runs.
+
+**Commands on the allow list** run without asking only when they are plain words: no quotes, variables, pipes or other
+shell syntax, and no path outside the project or to a secret file. Anything else asks, and then runs in bash exactly as shown.
+Building or testing a project runs that project's code (`cargo check`, `pytest`...): do not open a repo you do not trust.
+
 Repo settings (`.agent/config.toml`, all optional, unknown keys rejected; they override the user config):
 
 ```toml
 verify = "npx tsc --noEmit -p src/tsconfig.app.json"  # default: detected; "" disables
-allow = ["git status", "git diff", "ls", "npm run lint"]
 plan = false
 auto_plan = true
 max_turns = 25
@@ -172,6 +196,7 @@ compact_at = 9000        # default: 3/4 of context_limit; summarises, keeping th
 repo_map = true          # files + top-level definitions in the prompt (2/6 -> 4/6 on real-repo tasks)
 retrieval = "auto"      # FTS5 keyword retrieval runs when the repo map is truncated; use "off" or "on" to override
 server = "http://127.0.0.1:8080"
+# also: provider, model, max_verify_attempts, code_mode, cloud, cloud_mask
 ```
 
 `AGENTS.md` in the repo root is added to the system prompt. Logs and undo data: `%LOCALAPPDATA%\agent\agent.db` (secrets redacted).
@@ -190,12 +215,14 @@ Command palette: **Local Agent: Open** (chat panel, diffs, cancel, undo), **Undo
 ## Eval
 
 ```
-target/release/agent-eval --sanity              # graders fail on the fixture and pass on solution/
-target/release/agent-eval --repeat 2 --label "what changed"
-target/release/agent-eval --only rs-vi --no-repo-map     # A/B a feature on a subset
+cd dg && dg build src/eval.dg --release -o build/windows-x64/eval.exe && cd ..
+dg/build/windows-x64/eval.exe --sanity              # graders fail on the fixture and pass on solution/
+dg/build/windows-x64/eval.exe --repeat 2 --label "what changed"
+dg/build/windows-x64/eval.exe --only dg-vi --no-repo-map     # A/B a feature on a subset
 node vscode/test/protocol.test.js               # editor protocol end to end (needs the server)
 ```
 
 Tasks are `eval/tasks/<name>/{task.toml, repo/, solution/}`; `source = "../../.."` in `task.toml` uses a real
 codebase (this repo) instead of `repo/`. Results append to `eval/results.jsonl`.
+The server is the one in your own config unless `--server` is given.
 Rule: keep a change only if the pass rate, tokens or time improve.
