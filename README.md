@@ -1,6 +1,6 @@
 # Local coding agent
 
-Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.3.
+Coding agent for Windows in [Dungeon](dg/) (`.dg`) on a local model served by llama-server. Needs `dg` 0.1.4.
 
 ## Install
 
