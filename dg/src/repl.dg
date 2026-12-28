@@ -3,6 +3,7 @@ import agent
 import commands
 import config
 import context
+import delegate
 import edit
 import lessons
 import model
@@ -20,6 +21,7 @@ import tools
 import ui
 import std.diff
 import std.fs
+import std.json
 import std.path
 import std.process
 import std.task
@@ -43,6 +45,10 @@ fn builtin() -> list[Command]:
         ("/config", "[user]", "edit the repo config (or the per-user one) in $EDITOR, then reload it"),
         ("/bash", "<command>", "run a bash command now (normal approval applies)"),
         ("/ask", "<question>", "ask the cloud advisor (needs cloud = true; you approve exactly what is sent)"),
+        ("/claude", "<task>", "hand a task to Claude Code in this project; again: go on in the same session"),
+        ("/codex", "<task>", "hand a task to Codex"),
+        ("/copilot", "<task>", "hand a task to GitHub Copilot"),
+        ("/antigravity", "<task>", "hand a task to Antigravity"),
         ("/review", "", "ask the cloud advisor whether the last task's change does what it asked"),
         ("/lessons", "", "list the saved lessons (.agent/lessons.md)"),
         ("/skills", "", "list skills (.claude/skills, .claude/commands, here or in your home folder)"),
@@ -73,6 +79,9 @@ struct Repl:
     carry: Rc[str]
     server: Rc[Option[server.Server]]
     remote: Rc[Option[remote.Remote]]
+    trusted: Rc[list[str]]
+    sessions: Rc[dict[str, str]]
+    copy: Rc[Option[delegate.Copy]]
 
 fn chat_models(cfg: config.Config) -> list[str]:
     let dir = path.parent(cfg.serve.model)
@@ -432,6 +441,7 @@ async fn command(r: Repl, line: str) -> bool:
         "/clear" =>
             r.msgs.set([])
             r.carry.set("")
+            r.sessions.set({})
             r.s.used.set(0)
             r.s.note("new conversation")
         "/accept-all" =>
@@ -455,6 +465,7 @@ async fn command(r: Repl, line: str) -> bool:
         "/config" => await configure(console, arg == "user")
         "/ask" => await ask(console, rest)
         "/bash" => await bash(console, rest, false)
+        "/claude" | "/codex" | "/copilot" | "/antigravity" => await hand_over(console, name.slice(1, name.len()), rest)
         "/review" => await review_last(console)
         "/undo" => await undo(console)
         "/lessons" =>
@@ -505,6 +516,119 @@ async fn run_task(r: Repl, text: str, from_phone: bool):
     match r.remote.get():
         Some(phone) => phone.publish(remote.message("idle", [("outcome", ui.text(outcome))]))
         None => pass
+
+async fn agrees(r: Repl, w: delegate.Worker) -> bool:
+    if r.trusted.get().contains(w.name):
+        return true
+    r.s.out("\n" + r.s.yellow("● ") + r.s.bold(f"{w.label} works on a copy of this project"))
+    r.s.note("It sends what it reads to its own service.")
+    r.s.note("The copy has no secret files such as .env, and none of the project's settings for other agents.")
+    r.s.note("Its changes come into the project when it is finished; /undo takes them back.")
+    if not await r.s.confirm(f"Let {w.label} work on it?"):
+        return false
+    r.trusted.update(fn(v: inout list[str]): v.push(w.name))
+    return true
+
+async fn bring_in(r: Repl, job: agent.Job, copy: delegate.Copy) -> list[str]:
+    var changed: list[str] = []
+    match delegate.changes(copy):
+        Err(e) => r.s.failure(f"cannot tell which files changed: {e}")
+        Ok(all) =>
+            for change in all.found:
+                if job.halt.is_hit():
+                    break
+                let name = change.name
+                let (task_of, source, one) = (job, copy, change)
+                match await delegate.apply(task_of, source, one):
+                    Ok(_) => changed.push(name)
+                    Err(e) => r.s.out("  " + r.s.yellow(f"⚠ {terminal.printable(name)} was not changed: {terminal.printable(e)}"))
+            if not all.left_out.is_empty():
+                r.s.out("  " + r.s.yellow(f"⚠ not taken over (secret, settings or ignored files): {terminal.printable(tools.clip(all.left_out.join(", "), 1000))}"))
+    return changed
+
+async fn work_on_copy(r: Repl, w: delegate.Worker, task: str, job: agent.Job) -> (Result[str, str], list[str]):
+    let asked = await job.hook("UserPromptSubmit", "", [("prompt", ui.text(task))])
+    if asked.blocked:
+        return (Err(f"blocked by a hook: {asked.reason}"), [])
+    let copy = r.copy.get().unwrap_or(delegate.open_copy(r.root))
+    let kept = copy
+    r.copy.set(Some(kept))
+    job.busy("Copying the project")
+    let (fresh, stopping) = (copy, job.halt)
+    match await delegate.refresh(fresh, stopping):
+        Err(e) => return (Err(e), [])
+        Ok(_) => pass
+    job.busy(f"{w.label} is working")
+    let again = r.sessions.get().contains(w.name)
+    let words = task + (f"\n\n{asked.context}" if asked.context != "" else "") + ("\n\n(The files are the project's current ones. Earlier changes of yours that are missing were refused or undone by the user.)" if again else "")
+    let (cfg, whose, name, session, printing, halt) = (job.cfg, w, w.name, r.sessions.get().get(w.name).unwrap_or(""), job.screen.show, job.halt)
+    match await delegate.run(cfg, copy.dir, whose, session, words, printing, halt):
+        Err(e) => return (Err(f"{e}. Nothing was changed in the project"), [])
+        Ok(report) =>
+            var known = r.sessions.get()
+            known[name] = report.session
+            r.sessions.set(known)
+            r.s.draw(r.s.settle(true))
+            if report.refused > 0:
+                r.s.out("  " + r.s.yellow(f"⚠ {w.label} was not allowed to do {report.refused} action(s); its own settings decide that"))
+            job.busy("")
+            let (console, source) = (r, copy)
+            let changed = await bring_in(console, job, source)
+            return (Ok(report.summary if report.summary != "" else "Finished without a message."), changed)
+
+async fn hand_over(r: Repl, name: str, task: str):
+    let found = delegate.worker(name)
+    if task == "" or found.is_none():
+        r.s.note(f"usage: /{name} <task>")
+        return
+    let w = found.unwrap_or(delegate.workers()[0])
+    if r.s.mode.get() == "plan":
+        r.s.note(f"{w.label} would edit files: leave plan mode first (shift+tab)")
+        return
+    if task.len() > 20000:
+        r.s.failure("the task is too long: put the text in a file and name the file")
+        return
+    if not delegate.installed(w):
+        r.s.failure(f"{w.command[0]} is not on PATH: install {w.label} first")
+        return
+    let (console, asked) = (r, w)
+    if not await agrees(console, asked):
+        r.s.note("nothing was started")
+        return
+    let cfg = r.cfg.get()
+    match store.begin(cfg.db, r.root, f"/{name} {task}"):
+        Err(e) => r.s.failure(e)
+        Ok(log) =>
+            let halt = stop.fresh()
+            r.s.begin(halt)
+            let base = terminal.front(r.s, cfg)
+            let front = r.remote.get().map(fn(phone): remote.front(phone, r.s, cfg, false)).unwrap_or(base)
+            let job = agent.Job(cfg=cfg, root=r.root, verify="", screen=front, halt=halt, log=log, msgs=rc([]))
+            job.emit("start", [("task", ui.text(f"/{name} {task}")), ("root", ui.text(r.root)), ("verify", json.Value.Null)])
+            let (here, worker, words, same) = (r, w, task, job)
+            let (result, changed) = await work_on_copy(here, worker, words, same)
+            job.busy("")
+            let began = r.s.since.get()
+            r.s.end()
+            if not changed.is_empty() and not job.halt.is_hit():
+                await r.verify()
+            var outcome = "done"
+            var answer = ""
+            match result:
+                Ok(summary) =>
+                    answer = f"Its answer:\n{shell.brief(summary, 1500)}"
+                    job.emit("done", [("summary", ui.text(summary))])
+                Err(e) =>
+                    outcome = "cancelled" if job.halt.is_hit() else "failed"
+                    answer = f"It stopped: {e}"
+                    job.emit("failed", [("reason", ui.text("cancelled by user; nothing was changed in the project" if job.halt.is_hit() else e))])
+            job.log.db.close()
+            r.s.since.set(began)
+            r.s.worked()
+            r.keep(f"{w.label}, another coding agent, worked on this task: {task}\n{answer}\nFiles it changed: {shell.brief(changed.join(", "), 1000) if not changed.is_empty() else "none"}")
+            match r.remote.get():
+                Some(phone) => phone.publish(remote.message("idle", [("outcome", ui.text(outcome))]))
+                None => pass
 
 fn match_outcome(o: agent.Outcome) -> str:
     match o:
@@ -560,7 +684,7 @@ async fn run(cfg: config.Config, root: str):
     if cfg.accept_all:
         s.set_mode("auto")
     let (screen, settings) = (s, cfg)
-    let r = Repl(root=root, s=screen, cfg=rc(settings), msgs=rc([]), carry=rc(""), server=rc(None), remote=rc(None))
+    let r = Repl(root=root, s=screen, cfg=rc(settings), msgs=rc([]), carry=rc(""), server=rc(None), remote=rc(None), trusted=rc([]), sessions=rc({}), copy=rc(None))
     let probe = cfg
     let up = await model.health(probe)
     r.refresh()
@@ -613,3 +737,5 @@ async fn run(cfg: config.Config, root: str):
     r.halt_server(true)
     s.pause()
     s.keyboard_off()
+    if r.copy.get().is_some():
+        await delegate.clean(r.cfg.get(), r.copy.get())

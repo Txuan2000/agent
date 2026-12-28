@@ -816,6 +816,7 @@ impl Screen:
                     self.draw_full(head + self.block(text, 30, "0"), head + self.whole(text, "0"))
                 else:
                     self.note(f"advisor: {ui.text_at(e, "note")}")
+            "says" => self.draw(self.settle(true) + self.text_block(printable(ui.text_at(e, "text")), true))
             "tool_call" => self.called(json.get(e, "call").unwrap_or(json.Value.Null))
             "denied" => self.draw(self.settle(false) + self.block("denied", 1, "33"))
             "hook" =>
@@ -863,6 +864,7 @@ impl Screen:
         if ui.text_at(call, "tool") == "done":
             self.finish_text(ui.text_at(json.get(call, "args").unwrap_or(json.Value.Null), "summary"))
             return
+        self.draw(self.settle(true))
         let (name, arg) = label(call)
         self.call.set(printable(name + (f"({arg})" if arg != "" else "")).replace("\n", " "))
         self.draw("" if self.tty else self.settle(true))
@@ -934,7 +936,9 @@ fn label(call: json.Value) -> (str, str):
         "code" => return ("Code", f"{ui.text_at(args, "script").lines().filter(fn(l): l.contains("repo.") or l.contains("edit.")).len()} calls")
         "git_status" => return ("GitStatus", "")
         "git_diff" => return ("GitDiff", file)
-        other => return (other, "")
+        other =>
+            let what = [file, ui.text_at(args, "pattern"), ui.text_at(args, "command")].filter(fn(t): t != "")
+            return (other, what[0] if not what.is_empty() else "")
 
 async fn tick(s: Screen):
     while s.tty:

@@ -75,6 +75,25 @@ same tools (path checks, secret blocking, undo). Eval on Qwen3.5-4B, 30 tasks: p
 ~6K vs ~13.5K prompt tokens per task, 8.9 vs 12.8 turns. `code_mode = false` (user or repo config) turns it
 off; then the prompt and grammar are exactly what they were before.
 
+## Hand a task to another agent
+
+`/claude`, `/codex`, `/copilot` and `/antigravity` followed by a task start the agent of that name, if it is installed and signed in.
+Its messages and actions appear in the console (and on the phone).
+
+- **It works on a copy of the project**, in a temporary folder. The copy leaves out secret files such as `.env`, what `.gitignore`
+  excludes, the git history, and settings that other agents would run from the project (`.claude`, `.codex`, `.mcp.json` and the like).
+- When it is finished, its changes come into the project like the agent's own edits: manual mode asks for every file, your
+  `PreToolUse` and `PostToolUse` hooks run, a file that you changed in the meantime is left alone, and the verify command runs.
+  `/undo` takes everything back, also binary files.
+- If it is cancelled (Esc) or fails, nothing in the project changes.
+- The same command again goes on in the same session; `/clear` starts a new one. The local model gets the answer and the list of
+  changed files, so you can go on from there.
+- **What it reads goes to its own service.** You confirm this once per agent and console.
+- What it may do is up to your own settings for it: nobody is asked while it runs. The copy is not a sandbox: an agent that may run commands
+  or read other folders can still reach the rest of the disk.
+- Without ignored folders such as `node_modules` it often cannot run the project's tests; the verify command runs in the project afterwards.
+- It is not available in plan mode, and the local model cannot start it. A project with more than 20,000 files or 1 GB is refused.
+
 ## Hooks
 
 Hooks are your own commands that run around the agent's actions, in the format of Claude Code. Put them in

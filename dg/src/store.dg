@@ -1,5 +1,6 @@
 import config
 import tools
+import std.bin
 import std.fs
 import std.json
 import std.path
@@ -10,6 +11,7 @@ import std.time
 struct Undo:
     task: str
     files: list[(str, Option[str])]
+    binaries: list[(str, list[u8])]
 
 struct Mask:
     find: regex.Regex
@@ -77,14 +79,24 @@ fn new_session(db: sqlite.Db, root: str, task: str) -> Result[int, str]:
     return Ok(db.last_id())
 
 fn snapshot(db: sqlite.Db, session: int, file: str, before: Option[str]) -> Result[(), str]:
-    let old = before.map(fn(t): sqlite.Value.Text(t)).unwrap_or(sqlite.Value.Null)
+    return keep_before(db, session, file, before.map(fn(t): sqlite.Value.Text(t)).unwrap_or(sqlite.Value.Null))
+
+fn snapshot_bytes(db: sqlite.Db, session: int, file: str, before: Option[list[u8]]) -> Result[(), str]:
+    match before:
+        None => return keep_before(db, session, file, sqlite.Value.Null)
+        Some(data) =>
+            match bin.to_text(data, 0, data.len()):
+                Some(text) => return keep_before(db, session, file, sqlite.Value.Text(text) if not text.contains("\0") else sqlite.Value.Blob(data))
+                None => return keep_before(db, session, file, sqlite.Value.Blob(data))
+
+fn keep_before(db: sqlite.Db, session: int, file: str, old: sqlite.Value) -> Result[(), str]:
     db.query("insert or ignore into snapshots(session, path, before) values (?, ?, ?)", [sqlite.Value.Int(session), sqlite.Value.Text(file), old]).map_err(fn(e): text_of(e))?
     return Ok(())
 
 fn changes(db: sqlite.Db, root: str, limit: int) -> Result[list[Undo], str]:
     var out: list[Undo] = []
     for row in db.query("select id, task from sessions s where root = ? and exists (select 1 from snapshots where session = s.id) order by id desc limit ?", [sqlite.Value.Text(root), sqlite.Value.Int(limit)]).map_err(fn(e): text_of(e))?:
-        var undo = Undo(task="", files=[])
+        var undo = Undo(task="", files=[], binaries=[])
         match row[1]:
             sqlite.Value.Text(t) => undo.task = t
             _ => pass
@@ -92,6 +104,7 @@ fn changes(db: sqlite.Db, root: str, limit: int) -> Result[list[Undo], str]:
             match (kept[0], kept[1]):
                 (sqlite.Value.Text(file), sqlite.Value.Text(before)) => undo.files.push((file, Some(before)))
                 (sqlite.Value.Text(file), sqlite.Value.Null) => undo.files.push((file, None))
+                (sqlite.Value.Text(file), sqlite.Value.Blob(before)) => undo.binaries.push((file, before))
                 _ => return Err("agent database: unreadable snapshot")
         out.push(undo)
     return Ok(out)
@@ -105,6 +118,11 @@ fn last_change(db: sqlite.Db, root: str) -> Result[Undo, str]:
 fn restore(root: str, undo: Undo) -> Result[(), str]:
     for (file, _) in undo.files:
         tools.unmoved(root, file)?
+    for (file, _) in undo.binaries:
+        tools.unmoved(root, file)?
+    for (file, before) in undo.binaries:
+        fs.create_dir_all(path.parent(file)).map_err(fn(e): config.error_text(e))?
+        fs.write_bytes(file, before).map_err(fn(e): config.error_text(e))?
     for (file, before) in undo.files:
         match before:
             Some(text) =>
